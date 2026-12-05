@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { GoogleGenAI, Type } from "@google/genai";
+import { getEnvVar } from "@/lib/cloudflare/env";
 import { NBA_TEAMS, normalizeTeamCode } from "@/lib/data/nba-teams";
 import { getRepo } from "@/lib/db";
 import type { CourtWireRepository } from "@/lib/db/repository";
@@ -338,7 +339,7 @@ async function tryGeminiEditorial(
   headline_vi: string;
   summary_vi: string;
 } | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getEnvVar("GEMINI_API_KEY");
   if (!apiKey) return null;
 
   try {
@@ -426,7 +427,7 @@ export async function processRawWireItem(
 
   let usedGemini = false;
   let classified = null;
-  if (!options?.forceRuleBased && process.env.GEMINI_API_KEY) {
+  if (!options?.forceRuleBased && getEnvVar("GEMINI_API_KEY")) {
     classified = await tryGeminiEditorial(cleanedText, eventDate);
     if (classified) usedGemini = true;
   }

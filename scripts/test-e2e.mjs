@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 
 let PORT = 3100;
 let BASE_URL = `http://127.0.0.1:${PORT}`;
-const SCRATCH_DIR =
-  "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/4b8a3736-0788-4cf0-be6e-3c75676abfd6/scratch";
+const SCRATCH_DIR = path.join(os.tmpdir(), "court-wire-e2e");
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -27,6 +27,30 @@ function resolveChromiumPath() {
   if (process.env.PLAYWRIGHT_CHROMIUM_PATH && fs.existsSync(process.env.PLAYWRIGHT_CHROMIUM_PATH)) {
     return process.env.PLAYWRIGHT_CHROMIUM_PATH;
   }
+
+  if (process.platform === "win32") {
+    const winCandidates = [
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    ];
+    for (const c of winCandidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    const localPlaywright = path.join(process.env.LOCALAPPDATA || "", "ms-playwright");
+    if (fs.existsSync(localPlaywright)) {
+      const dirs = fs
+        .readdirSync(localPlaywright)
+        .filter((d) => d.startsWith("chromium-"))
+        .sort();
+      for (const d of dirs) {
+        const candidate = path.join(localPlaywright, d, "chrome-win64", "chrome.exe");
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  }
+
   const exact = "/opt/ms-playwright/chromium-1255/chrome-linux64/chrome";
   if (fs.existsSync(exact)) return exact;
 
@@ -42,7 +66,7 @@ function resolveChromiumPath() {
   }
   const sysChrome = "/usr/bin/google-chrome";
   if (fs.existsSync(sysChrome)) return sysChrome;
-  throw new Error("No Chromium executable found for Playwright E2E");
+  throw new Error("No Chromium/Chrome/Edge executable found for Playwright E2E");
 }
 
 async function waitForHealth(timeoutMs = 35_000) {
@@ -86,11 +110,16 @@ async function runViewportChecks(browser, viewport, label) {
   );
   assert.ok(overflowHome <= 1, `[${label}] Home horizontal overflow: ${overflowHome}px`);
 
-  // Assert core sections visible
+  // Assert core sections visible on Matchup (Insider Wire moved to dedicated /news tab)
   await page.locator('[data-testid="matchup-away-score"]').waitFor({ state: "visible" });
   await page.locator('[data-testid="matchup-home-score"]').waitFor({ state: "visible" });
   await page.locator('[data-testid="boxscore-scroll-container"]').waitFor({ state: "visible" });
-  await page.locator('[data-testid="insider-wire-panel"]').waitFor({ state: "visible" });
+  await page.locator('[data-testid="nav-link-news"]').waitFor({ state: "visible" });
+  assert.equal(
+    await page.locator('[data-testid="insider-wire-panel"]').count(),
+    0,
+    `[${label}] Insider Wire panel should not render on Matchup /`,
+  );
 
   // Assert 12 stat columns + PLAYER sticky column = 13 th cells
   const thCount = await page.locator('[data-testid="boxscore-scroll-container"] thead th').count();
@@ -122,7 +151,21 @@ async function runViewportChecks(browser, viewport, label) {
   await firstPlayerRow.click();
   const drawer = page.locator('[data-testid="player-drawer"]');
   await drawer.waitFor({ state: "visible" });
-  await page.waitForTimeout(300);
+  await drawer.getByText("SEASON AVERAGES").waitFor({ state: "visible", timeout: 10_000 });
+  const contractPolicyText = await drawer
+    .locator('[data-testid="contract-sync-policy"]')
+    .innerText();
+  const seasonAvgPolicyText = await drawer
+    .locator('[data-testid="season-avg-sync-policy"]')
+    .innerText();
+  assert.ok(
+    contractPolicyText.includes("TRANSFER WINDOW"),
+    `[${label}] Missing transfer window policy note: ${contractPolicyText}`,
+  );
+  assert.ok(
+    seasonAvgPolicyText.includes("POST-GAME"),
+    `[${label}] Missing post-game policy note: ${seasonAvgPolicyText}`,
+  );
   const drawerText = await drawer.innerText();
   assert.ok(
     drawerText.includes("CONTRACT") && drawerText.includes("SEASON AVERAGES"),
@@ -226,22 +269,56 @@ async function runViewportChecks(browser, viewport, label) {
     `[PASS][${label}] Realtime SSE DOM update (${awayBefore}-${homeBefore} -> ${awayAfter}-${homeAfter}), flashCount=${flashCount}, scrollLeft preserved=${scrollAfter}`,
   );
 
-  // 5. Test Insider Wire Filter, Source Links & Instant Search
+  // 5. Test dedicated /news tab (navigation, filters, team/source/sort, timeframe, layout, search)
+  await page.locator('[data-testid="nav-link-news"]').click();
+  await page.waitForURL("**/news");
+  await page.waitForLoadState("networkidle");
+
+  const overflowNews = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  assert.ok(overflowNews <= 1, `[${label}] News horizontal overflow: ${overflowNews}px`);
+
+  await page.locator('[data-testid="insider-wire-panel"]').waitFor({ state: "visible" });
   const initialWireCount = await page.locator('[data-testid="wire-item-card"]').count();
-  assert.ok(initialWireCount > 0, `[${label}] Expected wire items on home page`);
+  assert.ok(initialWireCount > 0, `[${label}] Expected wire items on /news page`);
+
   const wireSourceLinkCount = await page.locator('[data-testid="wire-source-link"]').count();
-  assert.ok(wireSourceLinkCount > 0, `[${label}] Expected clickable wire source links`);
+  assert.ok(wireSourceLinkCount > 0, `[${label}] Expected clickable wire source links on /news`);
   const firstWireHref = await page.locator('[data-testid="wire-source-link"]').first().getAttribute("href");
   const firstWireTarget = await page.locator('[data-testid="wire-source-link"]').first().getAttribute("target");
   assert.ok(firstWireHref && firstWireHref.startsWith("https://"), `[${label}] Invalid wire link href: ${firstWireHref}`);
   assert.equal(firstWireTarget, "_blank");
+
   await page.locator('[data-testid="wire-filter-TRADE"]').click();
   await page.locator('[data-testid="wire-filter-ALL"]').click();
+
+  await page.locator('[data-testid="news-team-select"]').selectOption("LAL");
+  await page.locator('[data-testid="news-team-select"]').selectOption("ALL");
+
+  const firstSourceOption = await page
+    .locator('[data-testid="news-source-select"] option')
+    .nth(1)
+    .getAttribute("value");
+  if (firstSourceOption) {
+    await page.locator('[data-testid="news-source-select"]').selectOption(firstSourceOption);
+    await page.locator('[data-testid="news-source-select"]').selectOption("ALL");
+  }
+
+  await page.locator('[data-testid="news-sort-select"]').selectOption("sources");
+  await page.locator('[data-testid="news-sort-select"]').selectOption("newest");
+
+  await page.locator('[data-testid="news-timeframe-24H"]').click();
+  await page.locator('[data-testid="news-timeframe-ALL"]').click();
+
+  await page.locator('[data-testid="news-layout-list"]').click();
+  await page.locator('[data-testid="news-layout-grid"]').click();
+
   await page.locator('[data-testid="wire-search-input"]').fill("zzzz_nonexistent_term");
   assert.equal(await page.locator('[data-testid="wire-item-card"]').count(), 0);
-  await page.locator('[data-testid="wire-search-input"]').fill("");
+  await page.locator('[data-testid="news-reset-filters"]').click();
   assert.equal(await page.locator('[data-testid="wire-item-card"]').count(), initialWireCount);
-  console.log(`[PASS][${label}] Insider Wire category, source links (${wireSourceLinkCount}), & instant search verified`);
+  console.log(`[PASS][${label}] Dedicated /news tab verified (${initialWireCount} items, ${wireSourceLinkCount} links, filters & layout OK)`);
 
   // 6. Test /standings page
   await page.goto(`${BASE_URL}/standings`, { waitUntil: "networkidle" });
@@ -377,7 +454,7 @@ async function main() {
   const nextBin = path.join(process.cwd(), "node_modules", "next", "dist", "bin", "next");
   const server = spawn(process.execPath, [nextBin, "start", "-p", String(PORT), "-H", "127.0.0.1"], {
     cwd: process.cwd(),
-    detached: true,
+    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, NODE_ENV: "production" },
   });
@@ -403,6 +480,16 @@ async function main() {
     for (const reqWorker of ["scoreboard", "boxscore", "injuries_pdf", "insider_wire"]) {
       assert.ok(workerNames.includes(reqWorker), `Missing health worker: ${reqWorker}`);
     }
+    assert.equal(
+      health.telemetryPolicy?.contracts?.mode,
+      "TRANSFER_WINDOW_ONLY",
+      "Expected health.telemetryPolicy.contracts.mode === TRANSFER_WINDOW_ONLY",
+    );
+    assert.equal(
+      health.telemetryPolicy?.seasonAverages?.mode,
+      "POST_GAME_FINAL_ONLY",
+      "Expected health.telemetryPolicy.seasonAverages.mode === POST_GAME_FINAL_ONLY",
+    );
     console.log("[PASS] /api/health verified:", {
       adapter: health.dbAdapter,
       avgLatencyMs: health.avgLatencyMs,
@@ -438,16 +525,20 @@ async function main() {
   } finally {
     if (browser) await browser.close().catch(() => null);
     if (server.pid) {
-      try {
-        process.kill(-server.pid, "SIGTERM");
-      } catch {
-        // Already exited
-      }
-      await new Promise((r) => setTimeout(r, 400));
-      try {
-        process.kill(-server.pid, "SIGKILL");
-      } catch {
-        // Already exited
+      if (process.platform === "win32") {
+        spawnSync("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+      } else {
+        try {
+          process.kill(-server.pid, "SIGTERM");
+        } catch {
+          // Already exited
+        }
+        await new Promise((r) => setTimeout(r, 400));
+        try {
+          process.kill(-server.pid, "SIGKILL");
+        } catch {
+          // Already exited
+        }
       }
     }
     process.exit(exitCode);

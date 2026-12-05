@@ -8,7 +8,13 @@ import {
   computeSleeperFpts,
   computeYahooFpts,
 } from "@/lib/fantasy/scoring";
-import type { BoxScoreRow, InjuryReport, Player, Team } from "@/lib/types";
+import type {
+  BoxScoreRow,
+  InjuryReport,
+  Player,
+  Team,
+  TelemetryPolicySnapshot,
+} from "@/lib/types";
 
 interface PlayerDrawerProps {
   playerId: string | null;
@@ -20,6 +26,7 @@ interface PlayerApiPayload {
   team: Team | null;
   recentBoxScore: BoxScoreRow | null;
   injuries: InjuryReport[];
+  telemetryPolicy?: TelemetryPolicySnapshot;
 }
 
 export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
@@ -43,7 +50,7 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
     if (!playerId) return;
     let cancelled = false;
     fetch(`/api/players/${encodeURIComponent(playerId)}`)
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? (res.json() as Promise<PlayerApiPayload>) : null))
       .then((payload: PlayerApiPayload | null) => {
         if (!cancelled && payload) {
           setLoaded({ playerId, payload });
@@ -64,6 +71,7 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
   const team = data?.team;
   const avg = p?.season_averages ?? {};
   const contract = p?.contract_summary ?? {};
+  const policy = data?.telemetryPolicy;
   const latestInj = data?.injuries?.[0];
 
   return (
@@ -146,7 +154,7 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
                     <div className="text-[10px] text-[#636B78] uppercase">CAP HIT / YRS LEFT</div>
                     <div className="font-mono-num tabular text-sm font-bold text-[#F3F5F8] mt-0.5">
                       {contract.cap_hit_pct ? `${contract.cap_hit_pct}%` : "—"} /{" "}
-                      {contract.years_remaining ?? 1}Y
+                      {contract.years_remaining != null ? `${contract.years_remaining}Y` : "—"}
                     </div>
                   </div>
                 </div>
@@ -161,6 +169,15 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
                   {contract.apron_note && (
                     <div className="text-[11px] text-[#9BA3B0]">{contract.apron_note}</div>
                   )}
+                  <div
+                    data-testid="contract-sync-policy"
+                    className="pt-1.5 mt-1.5 border-t border-[#23272F] text-[10px] font-mono-num text-[#636B78] uppercase"
+                  >
+                    {policy?.contracts.isOpen
+                      ? `TRANSFER WINDOW ACTIVE · ${policy.contracts.window}`
+                      : `TRANSFER WINDOW ONLY · NEXT: ${policy?.contracts.nextWindowStart ?? "2027-01-15"}`}
+                    {contract.synced_at ? ` · SYNCED ${contract.synced_at.slice(0, 10)}` : ""}
+                  </div>
                 </div>
               </section>
 
@@ -196,6 +213,18 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
                       </div>
                     </div>
                   ))}
+                </div>
+
+                <div
+                  data-testid="season-avg-sync-policy"
+                  className="mt-2 pt-1.5 border-t border-[#23272F] text-[10px] font-mono-num text-[#636B78] uppercase flex items-center justify-between gap-2"
+                >
+                  <span>POST-GAME FINAL SYNC</span>
+                  <span>
+                    {avg.synced_at
+                      ? `UPDATED ${avg.synced_at.slice(0, 10)}`
+                      : "UPDATES AFTER FINAL"}
+                  </span>
                 </div>
               </section>
 

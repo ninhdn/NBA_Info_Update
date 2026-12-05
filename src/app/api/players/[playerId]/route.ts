@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { ensureBootstrapped } from "@/lib/bootstrap";
 import { getRepo } from "@/lib/db";
 import { enrichPlayerProfile } from "@/lib/ingest/boxscore";
+import { getTelemetryPolicySnapshot } from "@/lib/ingest/player-telemetry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,14 +20,18 @@ export async function GET(
   }
 
   const player = await enrichPlayerProfile(existing, repo).catch(() => existing);
-  const team = player.team_id ? await repo.getTeamById(player.team_id) : null;
-  const recentBoxScore = await repo.getRecentBoxScoreForPlayer(player.id);
-  const injuries = await repo.getInjuriesForPlayer(player.id);
+  const [team, recentBoxScore, injuries, telemetryPolicy] = await Promise.all([
+    player.team_id ? repo.getTeamById(player.team_id) : Promise.resolve(null),
+    repo.getRecentBoxScoreForPlayer(player.id),
+    repo.getInjuriesForPlayer(player.id),
+    getTelemetryPolicySnapshot(repo),
+  ]);
 
   return NextResponse.json({
     player,
     team,
     recentBoxScore,
     injuries,
+    telemetryPolicy,
   });
 }

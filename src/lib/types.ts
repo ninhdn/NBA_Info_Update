@@ -10,6 +10,44 @@ export type ProviderMode = "PRIMARY" | "FALLBACK";
 
 export type ScheduleMode = "IDLE_WINDOW" | "PREGAME_WARMUP" | "LIVE_WINDOW" | "COOLDOWN_FINAL";
 
+export type TransferWindowKind = "OFFSEASON_FA" | "TRADE_DEADLINE" | "CLOSED";
+
+export interface TransferWindowStatus {
+  isOpen: boolean;
+  window: TransferWindowKind;
+  label: string;
+  nextWindowStart: string;
+}
+
+export interface PlayerTelemetrySyncState {
+  finalizedGameIds: string[];
+  lastSeasonAvgSyncAt: string | null;
+  lastSeasonAvgTriggerGameId: string | null;
+  lastContractSyncAt: string | null;
+  lastContractSyncWindow: TransferWindowKind | null;
+  lastContractSyncCount: number;
+  contractSyncCursor?: number;
+}
+
+export interface TelemetryPolicySnapshot {
+  contracts: {
+    mode: "TRANSFER_WINDOW_ONLY";
+    window: TransferWindowKind;
+    isOpen: boolean;
+    label: string;
+    nextWindowStart: string;
+    lastSyncAt: string | null;
+    lastSyncWindow: TransferWindowKind | null;
+    syncedCount: number;
+  };
+  seasonAverages: {
+    mode: "POST_GAME_FINAL_ONLY";
+    finalizedGamesTracked: number;
+    lastSyncAt: string | null;
+    lastTriggerGameId: string | null;
+  };
+}
+
 export interface Team {
   id: string;
   nba_team_id: number;
@@ -41,6 +79,8 @@ export interface ContractSummary {
   apron_note?: string;
   free_agency_year?: number;
   source?: string;
+  synced_at?: string;
+  sync_window?: TransferWindowKind;
 }
 
 export interface SeasonAverages {
@@ -56,6 +96,8 @@ export interface SeasonAverages {
   fg3_pct?: number;
   ft_pct?: number;
   ts_pct?: number;
+  synced_at?: string;
+  synced_after_game_id?: string;
 }
 
 export interface Player {

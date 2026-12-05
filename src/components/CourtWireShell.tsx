@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { InsiderWirePanel } from "@/components/InsiderWirePanel";
 import { MatchupCenter } from "@/components/MatchupCenter";
 import { PlayerDrawer } from "@/components/PlayerDrawer";
 import { ScoreboardTicker } from "@/components/ScoreboardTicker";
@@ -14,7 +13,6 @@ import type {
   PlayEvent,
   ProviderMode,
   ScheduleMode,
-  WireItem,
 } from "@/lib/types";
 
 interface CourtWireShellProps {
@@ -23,11 +21,9 @@ interface CourtWireShellProps {
   initialBoxScores: BoxScoreRow[];
   initialInjuries: InjuryReport[];
   initialPlays: PlayEvent[];
-  initialWireItems: WireItem[];
   initialLatencyMs: number;
   initialSchedulerMode: ScheduleMode;
   initialProvider: ProviderMode;
-  initialNowMs: number;
 }
 
 export function CourtWireShell({
@@ -36,18 +32,15 @@ export function CourtWireShell({
   initialBoxScores,
   initialInjuries,
   initialPlays,
-  initialWireItems,
   initialLatencyMs,
   initialSchedulerMode,
   initialProvider,
-  initialNowMs,
 }: CourtWireShellProps) {
   const [games, setGames] = useState<GameWithTeams[]>(initialGames);
   const [activeGame, setActiveGame] = useState<GameWithTeams | null>(initialActiveGame);
   const [boxScores, setBoxScores] = useState<BoxScoreRow[]>(initialBoxScores);
   const [injuries, setInjuries] = useState<InjuryReport[]>(initialInjuries);
   const [plays, setPlays] = useState<PlayEvent[]>(initialPlays);
-  const [wireItems, setWireItems] = useState<WireItem[]>(initialWireItems);
 
   const [selectedTeamId, setSelectedTeamId] = useState<string>(
     initialActiveGame?.away_team_id ?? "",
@@ -143,22 +136,9 @@ export function CourtWireShell({
     }
   }, []);
 
-  const handleWireItem = useCallback((item: WireItem) => {
-    setWireItems((prev) => {
-      const idx = prev.findIndex((p) => p.id === item.id || p.semantic_hash === item.semantic_hash);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = item;
-        return copy;
-      }
-      return [item, ...prev].slice(0, 80);
-    });
-  }, []);
-
   const stream = useLiveStream(liveEnabled, {
     onGameUpdate: handleGameUpdate,
     onBoxScoreUpdate: handleBoxScoreUpdate,
-    onWireItem: handleWireItem,
   });
 
   const handleSelectGame = async (gameId: string) => {
@@ -231,30 +211,24 @@ export function CourtWireShell({
 
       <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 lg:px-4 py-3">
         <h1 className="sr-only">COURT//WIRE NBA Real-Time Matchup and Insider Terminal</h1>
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-          <div className="lg:col-span-8 min-w-0">
-            {activeGame ? (
-              <MatchupCenter
-                game={activeGame}
-                boxScores={boxScores}
-                injuries={injuries}
-                plays={plays}
-                selectedTeamId={selectedTeamId || activeGame.away_team_id}
-                onSelectTeam={setSelectedTeamId}
-                onSelectPlayer={setDrawerPlayerId}
-                scoreFlashTokens={scoreFlashTokens}
-                cellFlashTokens={cellFlashTokens}
-              />
-            ) : (
-              <div className="bg-[#111317] border border-[#23272F] p-8 text-center text-xs font-mono-num text-[#636B78]">
-                NO GAMES SCHEDULED IN ACTIVE WINDOW
-              </div>
-            )}
-          </div>
-
-          <div className="lg:col-span-4 min-w-0 lg:sticky lg:top-13">
-            <InsiderWirePanel items={wireItems} initialNowMs={initialNowMs} />
-          </div>
+        <div className="min-w-0">
+          {activeGame ? (
+            <MatchupCenter
+              game={activeGame}
+              boxScores={boxScores}
+              injuries={injuries}
+              plays={plays}
+              selectedTeamId={selectedTeamId || activeGame.away_team_id}
+              onSelectTeam={setSelectedTeamId}
+              onSelectPlayer={setDrawerPlayerId}
+              scoreFlashTokens={scoreFlashTokens}
+              cellFlashTokens={cellFlashTokens}
+            />
+          ) : (
+            <div className="bg-[#111317] border border-[#23272F] p-8 text-center text-xs font-mono-num text-[#636B78]">
+              NO GAMES SCHEDULED IN ACTIVE WINDOW
+            </div>
+          )}
         </div>
       </main>
 

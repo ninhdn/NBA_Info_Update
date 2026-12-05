@@ -8,6 +8,12 @@ import {
 } from "@/lib/ingest/fantasy";
 import { ingestInjuries } from "@/lib/ingest/injuries-pdf";
 import { ingestInsiderWire } from "@/lib/ingest/insider-wire";
+import {
+  applyFantasySeasonStatsToPlayers,
+  loadTelemetrySyncState,
+  mergeFinalizedGameIds,
+  saveTelemetrySyncState,
+} from "@/lib/ingest/player-telemetry";
 import { ingestScoreboard } from "@/lib/ingest/scoreboard";
 import { ingestStandings } from "@/lib/ingest/standings";
 import { ensureSchedulerStarted } from "@/lib/orchestrator/scheduler";
@@ -73,6 +79,27 @@ export async function ensureBootstrapped(): Promise<void> {
     }
     if (existingSeason.length === 0) {
       await ingestFantasySeason(repo).catch(() => null);
+    }
+
+    const syncState = await loadTelemetrySyncState(repo);
+    if (!syncState.lastSeasonAvgSyncAt) {
+      const seasonRows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON).catch(() => []);
+      if (seasonRows.length > 0) {
+        const nowIso = new Date().toISOString();
+        await applyFantasySeasonStatsToPlayers(repo, {
+          rows: seasonRows,
+          triggerGameId: "bootstrap",
+          syncedAt: nowIso,
+        }).catch(() => 0);
+        const games = await repo.getGames(30).catch(() => []);
+        const finalGames = games.filter((g) => g.status === "FINAL");
+        await saveTelemetrySyncState(repo, {
+          ...syncState,
+          finalizedGameIds: mergeFinalizedGameIds(syncState.finalizedGameIds, finalGames),
+          lastSeasonAvgSyncAt: nowIso,
+          lastSeasonAvgTriggerGameId: "bootstrap",
+        }).catch(() => null);
+      }
     }
 
     globalForBootstrap.__courtWireBootstrapped = true;

@@ -11,8 +11,17 @@
     "test:ingest": "tsx scripts/test-ingest.ts",
     "test:dedup": "tsx scripts/test-dedup.ts",
     "test:fantasy": "tsx scripts/test-fantasy.ts",
+    "test:telemetry": "tsx scripts/test-telemetry.ts",
     "test:e2e": "node scripts/test-e2e.mjs",
-    "verify:all": "npm run test:ingest && npm run test:dedup && npm run test:fantasy && npm run lint:antislop && npm run lint && npm run build && npm run test:e2e"
+    "test:cf": "node scripts/test-cloudflare.mjs",
+    "cf:typegen": "wrangler types",
+    "cf:migrate:local": "wrangler d1 migrations apply DB --local",
+    "cf:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "cf:build": "opennextjs-cloudflare build",
+    "cf:preview": "opennextjs-cloudflare preview",
+    "cf:deploy": "opennextjs-cloudflare build && wrangler deploy",
+    "cf:dry-run": "wrangler deploy --dry-run",
+    "verify:all": "npm run test:telemetry && npm run test:ingest && npm run test:dedup && npm run test:fantasy && npm run lint:antislop && npm run lint && npm run build && npm run test:e2e"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -26,6 +35,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@opennextjs/cloudflare": "^1.20.20",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20",
@@ -36,6 +46,7 @@
     "playwright-core": "^1.65.2",
     "tailwindcss": "4.3.3",
     "tsx": "^4.23.15",
-    "typescript": "^5"
+    "typescript": "^5",
+    "wrangler": "^4.171.0"
   }
 }

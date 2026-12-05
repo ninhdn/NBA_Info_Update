@@ -451,6 +451,30 @@ export function getLatestInjuryPdfUrl(): string | null {
   return lastPdfUrlCache;
 }
 
+async function hashInjuryEntries(entries: ParsedInjuryEntry[]): Promise<string> {
+  const canonical = entries
+    .map((e) => [
+      e.teamId,
+      e.playerName.trim().toLowerCase(),
+      e.reportDate,
+      e.status,
+      e.injuryDetail,
+      e.sourceName,
+      e.sourceUrl ?? "",
+      e.isTwoWay ? 1 : 0,
+    ])
+    .sort((a, b) => {
+      const ka = `${a[0]}|${a[1]}|${a[2]}|${a[3]}|${a[4]}`;
+      const kb = `${b[0]}|${b[1]}|${b[2]}|${b[3]}|${b[4]}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  const encoded = new TextEncoder().encode(JSON.stringify(canonical));
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export async function ingestInjuries(repo: CourtWireRepository = getRepo()): Promise<{
   officialCount: number;
   espnCount: number;
@@ -583,6 +607,24 @@ export async function ingestInjuries(repo: CourtWireRepository = getRepo()): Pro
     }
   }
 
+  const currentHash = await hashInjuryEntries(mergedEntries);
+  const savedHash = await repo
+    .getSyncState<{ hash?: string }>("injuries:last_hash")
+    .catch(() => null);
+  if (mergedEntries.length > 0 && savedHash?.hash === currentHash) {
+    const existingReports = await repo.getInjuries({ limit: 500 });
+    if (existingReports.length > 0) {
+      return {
+        officialCount: result.data.entries.length,
+        espnCount: espnSupplementary.length,
+        pdfUrl: result.data.pdfUrl,
+        provider: result.provider,
+        latencyMs: result.latencyMs,
+        reports: existingReports,
+      };
+    }
+  }
+
   const upserts = [];
   for (const e of mergedEntries) {
     const player = await repo.upsertPlayer({
@@ -602,6 +644,15 @@ export async function ingestInjuries(repo: CourtWireRepository = getRepo()): Pro
   }
 
   await repo.upsertInjuryReports(upserts);
+  if (mergedEntries.length > 0) {
+    await repo
+      .setSyncState("injuries:last_hash", {
+        hash: currentHash,
+        count: mergedEntries.length,
+        updatedAt: new Date().toISOString(),
+      })
+      .catch(() => null);
+  }
 
   return {
     officialCount: result.data.entries.length,

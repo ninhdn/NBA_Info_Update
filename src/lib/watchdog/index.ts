@@ -1,3 +1,5 @@
+import { isCloudflareRuntime } from "@/lib/cloudflare/env";
+import { readEdgeState, writeEdgeState } from "@/lib/cloudflare/state";
 import { getRepo } from "@/lib/db";
 import { fetchJsonWithHeaders } from "@/lib/ingest/http";
 import { runSchedulerTick } from "@/lib/orchestrator/scheduler";
@@ -20,6 +22,8 @@ export interface WatchdogReport {
   workers: PipelineHealth[];
 }
 
+const EVENT_DRIVEN_WORKERS = new Set(["fantasy_season", "player_contracts"]);
+
 const globalForWatchdog = globalThis as unknown as {
   __courtWireLastWatchdog?: WatchdogReport;
   __courtWirePlays?: Map<string, unknown>;
@@ -41,6 +45,13 @@ async function probePrimaryForWorker(workerName: string): Promise<boolean> {
           : workerName === "fantasy_season"
             ? "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete?region=us&lang=en&contentorigin=espn&isqualified=false&page=1&limit=5&sort=offensive.avgPoints:desc"
             : "https://site.api.espn.com/apis/v2/sports/basketball/nba/standings",
+        { timeoutMs: 4000 },
+      );
+      return true;
+    }
+    if (workerName === "player_contracts") {
+      await fetchJsonWithHeaders(
+        "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/2/roster",
         { timeoutMs: 4000 },
       );
       return true;
@@ -70,6 +81,20 @@ async function probePrimaryForWorker(workerName: string): Promise<boolean> {
 
 export function getLastWatchdogReport(): WatchdogReport | null {
   return globalForWatchdog.__courtWireLastWatchdog ?? null;
+}
+
+export async function getLastWatchdogReportAsync(): Promise<WatchdogReport | null> {
+  if (globalForWatchdog.__courtWireLastWatchdog) {
+    return globalForWatchdog.__courtWireLastWatchdog;
+  }
+  if (isCloudflareRuntime()) {
+    const cached = await readEdgeState<WatchdogReport>("watchdog:last");
+    if (cached) {
+      globalForWatchdog.__courtWireLastWatchdog = cached;
+      return cached;
+    }
+  }
+  return null;
 }
 
 export async function runWatchdogAudit(): Promise<WatchdogReport> {
@@ -132,7 +157,8 @@ export async function runWatchdogAudit(): Promise<WatchdogReport> {
       }
     } else if (
       w.active_provider === "PRIMARY" &&
-      (w.consecutive_failures >= 2 || staleMs > 45 * 60_000)
+      (w.consecutive_failures >= 2 ||
+        (!EVENT_DRIVEN_WORKERS.has(w.worker_name) && staleMs > 45 * 60_000))
     ) {
       await repo.upsertPipelineHealth({
         worker_name: w.worker_name,
@@ -180,5 +206,8 @@ export async function runWatchdogAudit(): Promise<WatchdogReport> {
     workers: updatedWorkers,
   };
   globalForWatchdog.__courtWireLastWatchdog = report;
+  if (isCloudflareRuntime()) {
+    await writeEdgeState("watchdog:last", report, 24 * 3600).catch(() => null);
+  }
   return report;
 }

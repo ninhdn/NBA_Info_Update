@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "court-wire",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-12-05",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "court-wire-db",
+      "database_id": "b73d2809-8c71-4b51-bc98-eb906e146e14",
+      "migrations_dir": "cloudflare/migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CACHE",
+      "id": "0178a3469df24c74a146619cfa03e09c"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *", "*/10 * * * *", "0 5 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  }
+}

@@ -1,8 +1,19 @@
+import { isCloudflareRuntime } from "@/lib/cloudflare/env";
+import { readEdgeState, writeEdgeState } from "@/lib/cloudflare/state";
 import { getRepo } from "@/lib/db";
 import { getCachedPlaysForGame, ingestGameBoxScore } from "@/lib/ingest/boxscore";
-import { ingestFantasyRound, syncBoxScoresToCurrentFantasyRound } from "@/lib/ingest/fantasy";
+import {
+  ingestFantasyRound,
+  syncBoxScoresToCurrentFantasyRound,
+} from "@/lib/ingest/fantasy";
 import { ingestInjuries } from "@/lib/ingest/injuries-pdf";
 import { ingestInsiderWire } from "@/lib/ingest/insider-wire";
+import {
+  detectNewlyFinalGames,
+  loadTelemetrySyncState,
+  syncContractsIfTransferWindow,
+  syncPostGameSeasonAverages,
+} from "@/lib/ingest/player-telemetry";
 import { ingestScoreboard } from "@/lib/ingest/scoreboard";
 import { ingestStandings } from "@/lib/ingest/standings";
 import { getRealtimeHub } from "@/lib/realtime/hub";
@@ -129,8 +140,20 @@ function getState(): SchedulerState {
   return globalForScheduler.__courtWireScheduler;
 }
 
+interface PersistedSchedulerMeta {
+  lastScoreboardAt: number;
+  lastInjuriesAt: number;
+  lastWireAt: number;
+  lastStandingsAt: number;
+  lastFantasyAt: number;
+  lastTickAt: string | null;
+  lastEvaluation: ScheduleEvaluation;
+}
+
 export async function runSchedulerTick(options?: {
   force?: boolean;
+  forceContracts?: boolean;
+  forceAverages?: boolean;
 }): Promise<{
   evaluation: ScheduleEvaluation;
   ranWorkers: string[];
@@ -144,9 +167,26 @@ export async function runSchedulerTick(options?: {
   const ranWorkers: string[] = [];
   const repo = getRepo();
   const hub = getRealtimeHub();
+  const onCloudflare = isCloudflareRuntime();
 
   try {
+    if (onCloudflare) {
+      const saved = await readEdgeState<PersistedSchedulerMeta>("scheduler:state");
+      if (saved) {
+        state.lastScoreboardAt = saved.lastScoreboardAt ?? state.lastScoreboardAt;
+        state.lastInjuriesAt = saved.lastInjuriesAt ?? state.lastInjuriesAt;
+        state.lastWireAt = saved.lastWireAt ?? state.lastWireAt;
+        state.lastStandingsAt = saved.lastStandingsAt ?? state.lastStandingsAt;
+        state.lastFantasyAt = saved.lastFantasyAt ?? state.lastFantasyAt;
+        state.lastTickAt = saved.lastTickAt ?? state.lastTickAt;
+        if (saved.lastEvaluation) {
+          state.lastEvaluation = saved.lastEvaluation;
+        }
+      }
+    }
+
     const existingGames = await repo.getGames(30);
+    const syncState = await loadTelemetrySyncState(repo);
     const evaluation = computeScheduleMode(existingGames, new Date());
     state.lastEvaluation = evaluation;
     const now = Date.now();
@@ -161,10 +201,11 @@ export async function runSchedulerTick(options?: {
       const activeOrRecent = sb.games.filter(
         (g) => g.status === "LIVE" || g.status === "HALFTIME",
       );
-      const toFetchBox =
-        activeOrRecent.length > 0
-          ? activeOrRecent
-          : sb.games.filter((g) => g.status === "FINAL").slice(0, 2);
+      const newlyFinalInSb = detectNewlyFinalGames(sb.games, syncState.finalizedGameIds);
+      const boxTargetMap = new Map<string, Game>();
+      for (const g of activeOrRecent) boxTargetMap.set(g.game_id, g);
+      for (const g of newlyFinalInSb) boxTargetMap.set(g.game_id, g);
+      const toFetchBox = Array.from(boxTargetMap.values());
 
       for (const g of toFetchBox) {
         try {
@@ -231,12 +272,47 @@ export async function runSchedulerTick(options?: {
     if (force || now - state.lastFantasyAt >= fantasyInterval) {
       state.lastFantasyAt = now;
       ranWorkers.push("fantasy_round");
-      await ingestFantasyRound(0, repo).catch(() => null);
+      await ingestFantasyRound(0, repo, { force }).catch(() => null);
     }
 
+    // 5b. Season Averages: strictly updated once after a game becomes FINAL (never live mid-game)
     const updatedGames = await repo.getGames(30);
+    const avgRes = await syncPostGameSeasonAverages(repo, {
+      games: updatedGames,
+      force: Boolean(options?.force || options?.forceAverages),
+      syncIfEmpty: true,
+    }).catch(() => null);
+    if (avgRes?.synced) {
+      ranWorkers.push("season_averages_postgame");
+    }
+
+    // 6. Player Contracts & Salaries: only during NBA transfer windows (or one-time initial seed)
+    const contractRes = await syncContractsIfTransferWindow(repo, {
+      force: Boolean(options?.forceContracts),
+      maxTeamsPerRun: onCloudflare ? 10 : 30,
+    }).catch(() => null);
+    if (contractRes?.synced) {
+      ranWorkers.push("player_contracts");
+    }
+
     state.lastEvaluation = computeScheduleMode(updatedGames, new Date());
     state.lastTickAt = new Date().toISOString();
+
+    if (onCloudflare && ranWorkers.length > 0) {
+      await writeEdgeState<PersistedSchedulerMeta>("scheduler:state", {
+        lastScoreboardAt: state.lastScoreboardAt,
+        lastInjuriesAt: state.lastInjuriesAt,
+        lastWireAt: state.lastWireAt,
+        lastStandingsAt: state.lastStandingsAt,
+        lastFantasyAt: state.lastFantasyAt,
+        lastTickAt: state.lastTickAt,
+        lastEvaluation: state.lastEvaluation,
+      });
+      await writeEdgeState("live:version", {
+        updatedAt: state.lastTickAt,
+        ranWorkers,
+      });
+    }
 
     hub.broadcast({
       type: "health_update",
@@ -252,6 +328,10 @@ export async function runSchedulerTick(options?: {
 
 export function ensureSchedulerStarted(): SchedulerStatus {
   const state = getState();
+  if (isCloudflareRuntime()) {
+    state.running = true;
+    return getSchedulerStatus();
+  }
   if (!state.running) {
     state.running = true;
     state.timer = setInterval(() => {

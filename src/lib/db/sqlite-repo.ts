@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import Database from "better-sqlite3";
 import { NBA_TEAMS } from "@/lib/data/nba-teams";
 import type {
   BoxScoreRow,
@@ -24,6 +23,7 @@ import type {
 import type {
   CourtWireRepository,
   InsertWireItemInput,
+  PlayerTelemetryPatch,
   UpsertBoxScoreInput,
   UpsertGameInput,
   UpsertInjuryInput,
@@ -41,9 +41,112 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+interface SqliteStatementLike {
+  run: (...args: unknown[]) => unknown;
+  get: (...args: unknown[]) => unknown;
+  all: (...args: unknown[]) => unknown[];
+}
+
+interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  pragma: (directive: string) => unknown[];
+  prepare: (sql: string) => SqliteStatementLike;
+  transaction: <TArgs extends unknown[], TResult>(
+    fn: (...args: TArgs) => TResult,
+  ) => (...args: TArgs) => TResult;
+  close: () => void;
+}
+
+interface RawNodeSqliteStatement {
+  run: (...args: unknown[]) => unknown;
+  get: (...args: unknown[]) => unknown;
+  all: (...args: unknown[]) => unknown[];
+}
+
+interface RawNodeSqliteDatabase {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => RawNodeSqliteStatement;
+  close: () => void;
+}
+
+function normalizeSqlValue(v: unknown): unknown {
+  if (v === undefined) return null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  return v;
+}
+
+function createNodeSqliteAdapter(dbPath: string): SqliteDatabaseLike {
+  const getBuiltin = (process as unknown as {
+    getBuiltinModule?: (id: string) => { DatabaseSync?: new (p: string) => RawNodeSqliteDatabase } | undefined;
+  }).getBuiltinModule;
+  const sqliteMod = getBuiltin?.("node:sqlite");
+  if (!sqliteMod?.DatabaseSync) {
+    throw new Error("Node.js built-in node:sqlite (Node >= 22.5) is required for local SqliteRepository");
+  }
+  const raw = new sqliteMod.DatabaseSync(dbPath);
+
+  const adaptArgs = (paramNames: string[], args: unknown[]): unknown[] => {
+    if (
+      args.length === 1 &&
+      typeof args[0] === "object" &&
+      args[0] !== null &&
+      !Array.isArray(args[0]) &&
+      !(args[0] instanceof Uint8Array)
+    ) {
+      const obj = args[0] as Record<string, unknown>;
+      const mapped: Record<string, unknown> = {};
+      for (const name of paramNames) {
+        mapped[`@${name}`] = normalizeSqlValue(obj[name]);
+      }
+      return [mapped];
+    }
+    return args.map(normalizeSqlValue);
+  };
+
+  return {
+    exec(sql: string) {
+      raw.exec(sql);
+    },
+    pragma(directive: string) {
+      return raw.prepare(`PRAGMA ${directive}`).all();
+    },
+    prepare(sql: string): SqliteStatementLike {
+      const paramNames = Array.from(
+        new Set(Array.from(sql.matchAll(/@([a-zA-Z0-9_]+)/g), (m) => m[1])),
+      );
+      const stmt = raw.prepare(sql);
+      return {
+        run: (...args: unknown[]) => stmt.run(...adaptArgs(paramNames, args)),
+        get: (...args: unknown[]) => stmt.get(...adaptArgs(paramNames, args)),
+        all: (...args: unknown[]) => stmt.all(...adaptArgs(paramNames, args)),
+      };
+    },
+    transaction<TArgs extends unknown[], TResult>(fn: (...args: TArgs) => TResult) {
+      return (...args: TArgs): TResult => {
+        raw.exec("BEGIN");
+        try {
+          const result = fn(...args);
+          raw.exec("COMMIT");
+          return result;
+        } catch (err) {
+          try {
+            raw.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback errors if transaction already aborted
+          }
+          throw err;
+        }
+      };
+    },
+    close() {
+      raw.close();
+    },
+  };
+}
+
 export class SqliteRepository implements CourtWireRepository {
   public readonly adapterName = "sqlite" as const;
-  private db: Database.Database;
+  private db: SqliteDatabaseLike;
 
   constructor(dbPath?: string) {
     const resolvedPath =
@@ -53,7 +156,7 @@ export class SqliteRepository implements CourtWireRepository {
     if (resolvedPath !== ":memory:") {
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
     }
-    this.db = new Database(resolvedPath);
+    this.db = createNodeSqliteAdapter(resolvedPath);
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.pragma("busy_timeout = 5000");
@@ -268,6 +371,12 @@ export class SqliteRepository implements CourtWireRepository {
         fpts_sleeper REAL DEFAULT 0,
         updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
         PRIMARY KEY (season, player_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS scheduler_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       );
 
       CREATE INDEX IF NOT EXISTS idx_games_date_status ON games(game_date, status);
@@ -563,6 +672,63 @@ export class SqliteRepository implements CourtWireRepository {
       unknown
     >;
     return this.mapPlayer(created);
+  }
+
+  async bulkUpdatePlayerTelemetry(patches: PlayerTelemetryPatch[]): Promise<number> {
+    if (patches.length === 0) return 0;
+    const now = new Date().toISOString();
+    const selectStmt = this.db.prepare(
+      "SELECT contract_summary, season_averages FROM players WHERE id = ?",
+    );
+    const updateStmt = this.db.prepare(
+      `UPDATE players SET
+        espn_player_id = COALESCE(@espn_player_id, espn_player_id),
+        team_id = COALESCE(@team_id, team_id),
+        jersey_number = COALESCE(@jersey_number, jersey_number),
+        position = COALESCE(@position, position),
+        is_two_way = CASE WHEN @is_two_way = 1 THEN 1 ELSE is_two_way END,
+        contract_summary = @contract_summary,
+        season_averages = @season_averages,
+        updated_at = @updated_at
+      WHERE id = @id`,
+    );
+
+    let updated = 0;
+    const tx = this.db.transaction(() => {
+      for (const p of patches) {
+        const existing = selectStmt.get(p.player_id) as
+          | { contract_summary?: string; season_averages?: string }
+          | undefined;
+        if (!existing) continue;
+        const mergedContract = p.contract_summary
+          ? {
+              ...safeJsonParse<Record<string, unknown>>(existing.contract_summary, {}),
+              ...p.contract_summary,
+            }
+          : safeJsonParse<Record<string, unknown>>(existing.contract_summary, {});
+        const mergedSeason = p.season_averages
+          ? {
+              ...safeJsonParse<Record<string, unknown>>(existing.season_averages, {}),
+              ...p.season_averages,
+            }
+          : safeJsonParse<Record<string, unknown>>(existing.season_averages, {});
+
+        updateStmt.run({
+          id: p.player_id,
+          espn_player_id: p.espn_player_id ?? null,
+          team_id: p.team_id ?? null,
+          jersey_number: p.jersey_number ?? null,
+          position: p.position ?? null,
+          is_two_way: p.is_two_way ? 1 : 0,
+          contract_summary: JSON.stringify(mergedContract),
+          season_averages: JSON.stringify(mergedSeason),
+          updated_at: now,
+        });
+        updated += 1;
+      }
+    });
+    tx();
+    return updated;
   }
 
   async getPlayerById(id: string): Promise<Player | null> {
@@ -1523,6 +1689,35 @@ export class SqliteRepository implements CourtWireRepository {
       fpts_sleeper: Number(r.fpts_sleeper ?? 0),
       updated_at: String(r.updated_at ?? ""),
     }));
+  }
+
+  async getSyncState<T>(key: string): Promise<T | null> {
+    const row = this.db
+      .prepare("SELECT value FROM scheduler_state WHERE key = ?")
+      .get(key) as { value?: string } | undefined;
+    if (!row?.value) return null;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setSyncState<T>(key: string, value: T): Promise<void> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO scheduler_state (key, value, updated_at)
+         VALUES (@key, @value, @updated_at)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      )
+      .run({
+        key,
+        value: JSON.stringify(value),
+        updated_at: now,
+      });
   }
 
   close(): void {

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { ensureBootstrapped } from "@/lib/bootstrap";
 import { getRepo } from "@/lib/db";
-import { getCachedPlaysForGame, ingestGameBoxScore } from "@/lib/ingest/boxscore";
+import { getCachedPlaysForGameAsync, ingestGameBoxScore } from "@/lib/ingest/boxscore";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,7 +19,7 @@ export async function GET(
   }
 
   let boxScores = await repo.getBoxScoresForGame(gameId);
-  let plays = getCachedPlaysForGame(gameId);
+  let plays = await getCachedPlaysForGameAsync(gameId);
 
   if (game.status !== "SCHEDULED" && (boxScores.length === 0 || plays.length === 0)) {
     const ingested = await ingestGameBoxScore(game, repo).catch(() => null);

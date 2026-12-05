@@ -1,8 +1,19 @@
+import { isCloudflareRuntime } from "@/lib/cloudflare/env";
+import { readEdgeState, writeEdgeState } from "@/lib/cloudflare/state";
 import { normalizeTeamCode } from "@/lib/data/nba-teams";
 import { getRepo } from "@/lib/db";
 import type { CourtWireRepository, UpsertBoxScoreInput } from "@/lib/db/repository";
+import { normalizePlayerKeyName } from "@/lib/fantasy/scoring";
 import { executeWithCircuitBreaker } from "@/lib/ingest/circuit-breaker";
+import { CURRENT_NBA_SEASON } from "@/lib/ingest/fantasy";
 import { fetchJsonWithHeaders } from "@/lib/ingest/http";
+import {
+  buildContractSummaryFromEspn,
+  deriveSeasonAveragesFromFantasyRow,
+  evaluateTransferWindow,
+  type RawEspnContract,
+  syncSingleTeamContractsFromEspn,
+} from "@/lib/ingest/player-telemetry";
 import {
   computeIsClutch,
   computeTrueShootingPct,
@@ -130,6 +141,19 @@ function getPlaysCache(): Map<string, PlayEvent[]> {
 
 export function getCachedPlaysForGame(gameId: string): PlayEvent[] {
   return getPlaysCache().get(gameId) ?? [];
+}
+
+export async function getCachedPlaysForGameAsync(gameId: string): Promise<PlayEvent[]> {
+  const mem = getPlaysCache().get(gameId);
+  if (mem && mem.length > 0) return mem;
+  if (isCloudflareRuntime()) {
+    const cached = await readEdgeState<PlayEvent[]>(`plays:${gameId}`);
+    if (cached && cached.length > 0) {
+      getPlaysCache().set(gameId, cached);
+      return cached;
+    }
+  }
+  return [];
 }
 
 function summarizeTimeline(plays: PlayEvent[], finalAway: number, finalHome: number): {
@@ -522,6 +546,11 @@ export async function ingestGameBoxScore(
 
   if (payload.plays.length > 0) {
     getPlaysCache().set(game.game_id, payload.plays);
+    if (isCloudflareRuntime()) {
+      await writeEdgeState(`plays:${game.game_id}`, payload.plays.slice(-60), 6 * 3600).catch(
+        () => null,
+      );
+    }
   }
 
   return {
@@ -532,122 +561,184 @@ export async function ingestGameBoxScore(
   };
 }
 
-function formatUsdCompact(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return "Undisclosed";
-  if (amount >= 1_000_000) return `$${(amount / 1_000_000).toFixed(2)}M`;
-  return `$${amount.toLocaleString("en-US")}`;
-}
-
 export async function enrichPlayerProfile(
   player: Player,
   repo: CourtWireRepository = getRepo(),
 ): Promise<Player> {
-  if (!player.espn_player_id) return player;
-  // Return cached enrichment if updated within last 6 hours and already populated
-  const hasStats = player.season_averages && player.season_averages.pts !== undefined;
-  const hasContract = player.contract_summary && player.contract_summary.salary_current !== undefined;
-  const ageMs = Date.now() - Date.parse(player.updated_at || "0");
-  if (hasStats && hasContract && ageMs < 6 * 3600 * 1000) {
+  const hasInitialStats =
+    Boolean(player.season_averages && player.season_averages.pts !== undefined);
+  const hasInitialContract = Boolean(
+    player.contract_summary?.synced_at || player.contract_summary?.salary_current,
+  );
+  if (hasInitialStats && hasInitialContract) {
     return player;
   }
 
-  let seasonAverages: SeasonAverages = { ...player.season_averages };
-  let contractSummary: ContractSummary = { ...player.contract_summary };
-  let isTwoWay = player.is_two_way;
+  let workingPlayer = player;
+  let seasonAverages: SeasonAverages = { ...workingPlayer.season_averages };
+  let contractSummary: ContractSummary = { ...workingPlayer.contract_summary };
+  let espnPlayerId = workingPlayer.espn_player_id;
+  let isTwoWay = workingPlayer.is_two_way;
+  let changed = false;
+  const nowUtc = new Date();
+  const nowIso = nowUtc.toISOString();
 
-  const [statsRes, coreRes] = await Promise.allSettled([
-    fetchJsonWithHeaders<{
-      categories?: Array<{
-        name?: string;
-        labels?: string[];
-        statistics?: Array<{
-          season?: { displayName?: string; year?: number };
-          stats?: string[];
-        }>;
-      }>;
-    }>(
-      `https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/${player.espn_player_id}/stats`,
-      { timeoutMs: 4500 },
-    ),
-    fetchJsonWithHeaders<{
-      contract?: {
-        salary?: number;
-        yearsRemaining?: number;
-        minimumSalaryException?: boolean;
-        tradeRestriction?: boolean;
-        tradeKicker?: { active?: boolean; percentage?: number };
-        season?: { $ref?: string };
-      };
-    }>(
-      `https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/athletes/${player.espn_player_id}`,
-      { timeoutMs: 4500 },
-    ),
-  ]);
-
-  if (statsRes.status === "fulfilled") {
-    const avgCat = statsRes.value.categories?.find((c) => c.name === "averages");
-    const labels = (avgCat?.labels ?? []).map((l) => l.toUpperCase());
-    const latestRow = avgCat?.statistics?.[avgCat.statistics.length - 1];
-    if (latestRow?.stats?.length) {
-      const m = new Map<string, string>();
-      labels.forEach((l, i) => {
-        if (latestRow.stats?.[i] !== undefined) m.set(l, latestRow.stats[i]);
-      });
-      const fgMa = parseMadeAttempted(m.get("FG"));
-      const ftMa = parseMadeAttempted(m.get("FT"));
-      const pts = parseFloatSafe(m.get("PTS"), 0);
-      seasonAverages = {
-        season: latestRow.season?.displayName ?? "2026-27",
-        gp: parseIntSafe(m.get("GP"), 0),
-        min: m.get("MIN") ?? "0.0",
-        pts,
-        reb: parseFloatSafe(m.get("REB"), 0),
-        ast: parseFloatSafe(m.get("AST"), 0),
-        stl: parseFloatSafe(m.get("STL"), 0),
-        blk: parseFloatSafe(m.get("BLK"), 0),
-        fg_pct: parseFloatSafe(m.get("FG%"), 0),
-        fg3_pct: parseFloatSafe(m.get("3P%"), 0),
-        ft_pct: parseFloatSafe(m.get("FT%"), 0),
-        ts_pct: computeTrueShootingPct(pts, fgMa.attempted, ftMa.attempted),
-      };
+  // 1. Hydrate contract & ESPN ID via single-team roster fetch ONLY if never synced yet
+  let rosterFetchSucceeded = false;
+  if (!hasInitialContract && workingPlayer.team_id) {
+    try {
+      await syncSingleTeamContractsFromEspn(workingPlayer.team_id, repo, nowUtc);
+      rosterFetchSucceeded = true;
+    } catch {
+      rosterFetchSucceeded = false;
+    }
+    const refreshed = await repo.getPlayerById(workingPlayer.id);
+    if (refreshed) {
+      workingPlayer = refreshed;
+      espnPlayerId = refreshed.espn_player_id ?? espnPlayerId;
+      isTwoWay = refreshed.is_two_way;
+      contractSummary = { ...refreshed.contract_summary };
+      if (refreshed.season_averages?.pts !== undefined) {
+        seasonAverages = { ...refreshed.season_averages };
+      }
     }
   }
 
-  if (coreRes.status === "fulfilled" && coreRes.value.contract) {
-    const c = coreRes.value.contract;
-    const salaryNum = parseIntSafe(c.salary, 0);
-    if (salaryNum > 0 && salaryNum < 700_000) {
-      isTwoWay = true;
+  const hasStatsNow = seasonAverages.pts !== undefined;
+  const hasContractNow = Boolean(
+    contractSummary.synced_at || contractSummary.salary_current,
+  );
+
+  // 2. Hydrate season averages from local post-game DB cache first (0 external HTTP requests)
+  if (!hasStatsNow) {
+    const seasonRows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON).catch(() => []);
+    const normTarget = normalizePlayerKeyName(workingPlayer.full_name);
+    const matchedRow =
+      (espnPlayerId != null
+        ? seasonRows.find((r) => r.espn_player_id === espnPlayerId)
+        : undefined) ??
+      (workingPlayer.team_id
+        ? seasonRows.find(
+            (r) =>
+              r.team_id === workingPlayer.team_id &&
+              normalizePlayerKeyName(r.player_name) === normTarget,
+          )
+        : undefined) ??
+      seasonRows.find((r) => normalizePlayerKeyName(r.player_name) === normTarget);
+
+    if (matchedRow && matchedRow.gp > 0) {
+      seasonAverages = deriveSeasonAveragesFromFantasyRow(matchedRow, nowIso, "db_cache");
+      changed = true;
+      if (espnPlayerId == null && matchedRow.espn_player_id != null) {
+        const owner = await repo.getPlayerByEspnId(matchedRow.espn_player_id);
+        if (!owner || owner.id === workingPlayer.id) {
+          espnPlayerId = matchedRow.espn_player_id;
+        }
+      }
+    } else if (espnPlayerId != null) {
+      // Never fetch live-game averages mid-game; only allow one-time init if player's team is not LIVE/HALFTIME
+      const recentGames = await repo.getGames(15).catch(() => []);
+      const teamCurrentlyLive = workingPlayer.team_id
+        ? recentGames.some(
+            (g) =>
+              (g.status === "LIVE" || g.status === "HALFTIME") &&
+              (g.away_team_id === workingPlayer.team_id ||
+                g.home_team_id === workingPlayer.team_id),
+          )
+        : false;
+
+      if (!teamCurrentlyLive) {
+        const statsRes = await fetchJsonWithHeaders<{
+          categories?: Array<{
+            name?: string;
+            labels?: string[];
+            statistics?: Array<{
+              season?: { displayName?: string; year?: number };
+              stats?: string[];
+            }>;
+          }>;
+        }>(
+          `https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/${espnPlayerId}/stats`,
+          { timeoutMs: 4500 },
+        ).catch(() => null);
+
+        const avgCat = statsRes?.categories?.find((c) => c.name === "averages");
+        const labels = (avgCat?.labels ?? []).map((l) => l.toUpperCase());
+        const latestRow = avgCat?.statistics?.[avgCat.statistics.length - 1];
+        if (latestRow?.stats?.length) {
+          const m = new Map<string, string>();
+          labels.forEach((l, i) => {
+            if (latestRow.stats?.[i] !== undefined) m.set(l, latestRow.stats[i]);
+          });
+          const fgMa = parseMadeAttempted(m.get("FG"));
+          const ftMa = parseMadeAttempted(m.get("FT"));
+          const pts = parseFloatSafe(m.get("PTS"), 0);
+          seasonAverages = {
+            season: latestRow.season?.displayName ?? CURRENT_NBA_SEASON,
+            gp: parseIntSafe(m.get("GP"), 0),
+            min: m.get("MIN") ?? "0.0",
+            pts,
+            reb: parseFloatSafe(m.get("REB"), 0),
+            ast: parseFloatSafe(m.get("AST"), 0),
+            stl: parseFloatSafe(m.get("STL"), 0),
+            blk: parseFloatSafe(m.get("BLK"), 0),
+            fg_pct: parseFloatSafe(m.get("FG%"), 0),
+            fg3_pct: parseFloatSafe(m.get("3P%"), 0),
+            ft_pct: parseFloatSafe(m.get("FT%"), 0),
+            ts_pct: computeTrueShootingPct(pts, fgMa.attempted, ftMa.attempted),
+            synced_at: nowIso,
+            synced_after_game_id: "profile_init",
+          };
+          changed = true;
+        }
+      }
     }
-    const salaryCap2026 = 154_647_000;
-    contractSummary = {
-      salary_current: salaryNum > 0 ? formatUsdCompact(salaryNum) : "Two-Way / Min",
-      salary_numeric: salaryNum,
-      years_remaining: parseIntSafe(c.yearsRemaining, 1),
-      contract_type: isTwoWay
-        ? "Two-Way Contract"
-        : c.minimumSalaryException
-          ? "Veteran Minimum Exception"
-          : salaryNum >= 35_000_000
-            ? "Max / Designated Veteran Extension"
-            : "Standard NBA Contract",
-      cap_hit_pct: salaryNum > 0 ? Number(((salaryNum / salaryCap2026) * 100).toFixed(1)) : 0,
-      apron_note: c.tradeRestriction
-        ? "Trade restriction active under CBA"
-        : c.tradeKicker?.active
-          ? `Includes ${c.tradeKicker.percentage ?? 15}% Trade Kicker`
-          : "Trade-eligible under First/Second Apron matching rules",
-      source: "ESPN / NBA CBA Feed",
-    };
+  }
+
+  // 3. Fallback single-player contract lookup ONLY if roster sync didn't populate synced_at
+  if (!hasContractNow) {
+    const win = evaluateTransferWindow(nowUtc);
+    let rawContract: RawEspnContract | undefined;
+    let coreFetchSucceeded = false;
+    if (espnPlayerId != null) {
+      const coreRes = await fetchJsonWithHeaders<{
+        contract?: RawEspnContract;
+      }>(
+        `https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/athletes/${espnPlayerId}`,
+        { timeoutMs: 4500 },
+      ).catch(() => null);
+      if (coreRes !== null) {
+        coreFetchSucceeded = true;
+        rawContract = coreRes.contract;
+      }
+    }
+
+    // Only stamp contract_summary (including "Undisclosed") if at least one network source responded
+    if (rosterFetchSucceeded || coreFetchSucceeded) {
+      const built = buildContractSummaryFromEspn(
+        rawContract,
+        isTwoWay,
+        nowIso,
+        win.window,
+        contractSummary,
+      );
+      contractSummary = built.contract;
+      isTwoWay = built.isTwoWay;
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return workingPlayer;
   }
 
   return await repo.upsertPlayer({
-    nba_player_id: player.nba_player_id,
-    espn_player_id: player.espn_player_id,
-    team_id: player.team_id,
-    full_name: player.full_name,
-    jersey_number: player.jersey_number,
-    position: player.position,
+    nba_player_id: workingPlayer.nba_player_id,
+    espn_player_id: espnPlayerId,
+    team_id: workingPlayer.team_id,
+    full_name: workingPlayer.full_name,
+    jersey_number: workingPlayer.jersey_number,
+    position: workingPlayer.position,
     is_two_way: isTwoWay,
     contract_summary: contractSummary,
     season_averages: seasonAverages,

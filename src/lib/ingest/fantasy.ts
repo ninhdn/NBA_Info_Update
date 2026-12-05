@@ -15,6 +15,11 @@ import {
 } from "@/lib/fantasy/scoring";
 import { executeWithCircuitBreaker } from "@/lib/ingest/circuit-breaker";
 import { fetchJsonWithHeaders } from "@/lib/ingest/http";
+import {
+  detectNewlyFinalGames,
+  loadTelemetrySyncState,
+  syncPostGameSeasonAverages,
+} from "@/lib/ingest/player-telemetry";
 import { formatMinutes, parseIntSafe, parseMadeAttempted } from "@/lib/ingest/stats";
 import type {
   BoxScoreRow,
@@ -222,6 +227,7 @@ function parseEspnSummaryForRound(
 export async function ingestFantasyRound(
   roundOffset = 0,
   repo: CourtWireRepository = getRepo(),
+  options?: { force?: boolean },
 ): Promise<{
   round: FantasyRoundInfo;
   gamesCount: number;
@@ -239,6 +245,7 @@ export async function ingestFantasyRound(
   }>({
     workerName: "fantasy_round",
     repo,
+    bypassFallback: Boolean(options?.force),
     primary: async () => {
       const settledBoards = await Promise.allSettled(
         round.dates.map(async (ymd) => {
@@ -511,7 +518,7 @@ export async function buildFantasyRoundPayload(
   );
 
   if (options?.forceRefresh || games.length === 0 || missingPlayedBox || hasStaleLiveGame) {
-    await ingestFantasyRound(safeOffset, repo).catch(() => null);
+    await ingestFantasyRound(safeOffset, repo, { force: Boolean(options?.forceRefresh) }).catch(() => null);
     [games, logs] = await Promise.all([
       repo.getFantasyRoundGames(round.round_number),
       repo.getFantasyRoundLogs(round.round_number),
@@ -562,12 +569,21 @@ interface EspnByAthleteResponse {
   }>;
 }
 
+interface NbaLeagueDashStatsResponse {
+  resultSets?: Array<{
+    name?: string;
+    headers?: string[];
+    rowSet?: Array<Array<string | number | null>>;
+  }>;
+}
+
 function roundSeason1(val: number): number {
   return Number.isFinite(val) ? Math.round(val * 10) / 10 : 0;
 }
 
 export async function ingestFantasySeason(
   repo: CourtWireRepository = getRepo(),
+  options?: { force?: boolean },
 ): Promise<{
   season: string;
   playersCount: number;
@@ -577,6 +593,7 @@ export async function ingestFantasySeason(
   const result = await executeWithCircuitBreaker<Omit<FantasySeasonStatRow, "updated_at">[]>({
     workerName: "fantasy_season",
     repo,
+    bypassFallback: Boolean(options?.force),
     primary: async () => {
       const baseUrl =
         "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete?region=us&lang=en&contentorigin=espn&isqualified=false&limit=500&sort=offensive.avgPoints:desc";
@@ -734,7 +751,140 @@ export async function ingestFantasySeason(
       }
       return rows;
     },
-    fallback: async () => repo.getFantasySeasonStats(CURRENT_NBA_SEASON),
+    fallback: async () => {
+      try {
+        const nbaUrl =
+          "https://stats.nba.com/stats/leaguedashplayerstats?MeasureType=Base&PerMode=Totals&PlusMinus=N&PaceAdjust=N&Rank=N&LeagueID=00&Season=2026-27&SeasonType=Regular+Season&PORound=0&Outcome=&Location=&Month=0&SeasonSegment=&DateFrom=&DateTo=&OpponentTeamID=0&VsConference=&VsDivision=&GameSegment=&Period=0&ShotClockRange=&LastNGames=0";
+        const payload = await fetchJsonWithHeaders<NbaLeagueDashStatsResponse>(nbaUrl, {
+          timeoutMs: 10_000,
+        });
+        const rs = payload.resultSets?.[0];
+        const headers = rs?.headers ?? [];
+        const rowSet = rs?.rowSet ?? [];
+        const idxOf = (col: string) => headers.indexOf(col);
+
+        const iPlayerId = idxOf("PLAYER_ID");
+        const iPlayerName = idxOf("PLAYER_NAME");
+        const iTeam = idxOf("TEAM_ABBREVIATION");
+        const iGp = idxOf("GP");
+        const iMin = idxOf("MIN");
+        const iPts = idxOf("PTS");
+        const iReb = idxOf("REB");
+        const iAst = idxOf("AST");
+        const iStl = idxOf("STL");
+        const iBlk = idxOf("BLK");
+        const iTov = idxOf("TOV");
+        const iFgm = idxOf("FGM");
+        const iFga = idxOf("FGA");
+        const iFg3m = idxOf("FG3M");
+        const iFg3a = idxOf("FG3A");
+        const iFtm = idxOf("FTM");
+        const iFta = idxOf("FTA");
+        const iDd = idxOf("DD2");
+        const iTd = idxOf("TD3");
+
+        if (iPlayerName >= 0 && rowSet.length > 0) {
+          const allPlayers = await repo.getAllPlayers();
+          const nbaIdToPlayer = new Map<number, (typeof allPlayers)[number]>();
+          const nameToPlayer = new Map<string, (typeof allPlayers)[number]>();
+          for (const p of allPlayers) {
+            if (p.nba_player_id) nbaIdToPlayer.set(p.nba_player_id, p);
+            const norm = normalizePlayerKeyName(p.full_name);
+            if (p.team_id) nameToPlayer.set(`${p.team_id}:${norm}`, p);
+            if (!nameToPlayer.has(norm)) nameToPlayer.set(norm, p);
+          }
+
+          const byKey = new Map<string, Omit<FantasySeasonStatRow, "updated_at">>();
+          for (const r of rowSet) {
+            const fullName = String(r[iPlayerName] ?? "").trim();
+            if (!fullName) continue;
+            const gp = Math.round(Number(r[iGp] ?? 0));
+            if (!Number.isFinite(gp) || gp <= 0) continue;
+
+            const teamId = normalizeTeamCode(String(r[iTeam] ?? ""));
+            if (!teamId) continue;
+
+            const nbaId = iPlayerId >= 0 ? Number(r[iPlayerId]) : NaN;
+            const normName = normalizePlayerKeyName(fullName);
+            const matched =
+              (Number.isFinite(nbaId) ? nbaIdToPlayer.get(nbaId) : undefined) ??
+              nameToPlayer.get(`${teamId}:${normName}`) ??
+              nameToPlayer.get(normName);
+
+            const playerKey = matched?.espn_player_id
+              ? `espn:${matched.espn_player_id}`
+              : Number.isFinite(nbaId)
+                ? `nba:${nbaId}`
+                : `name:${normName}`;
+
+            const rawMin = Number(r[iMin] ?? 0);
+            const totalMin = roundSeason1(Number.isFinite(rawMin) ? rawMin : 0);
+            const avgMin = roundSeason1(gp > 0 ? totalMin / gp : 0);
+
+            const numAt = (idx: number) => {
+              if (idx < 0) return 0;
+              const v = Number(r[idx] ?? 0);
+              return Number.isFinite(v) ? Math.round(v) : 0;
+            };
+
+            const pts = numAt(iPts);
+            const reb = numAt(iReb);
+            const ast = numAt(iAst);
+            const stl = numAt(iStl);
+            const blk = numAt(iBlk);
+            const tov = numAt(iTov);
+            const fgm = numAt(iFgm);
+            const fga = numAt(iFga);
+            const fg3m = numAt(iFg3m);
+            const fg3a = numAt(iFg3a);
+            const ftm = numAt(iFtm);
+            const fta = numAt(iFta);
+            const dd = numAt(iDd);
+            const td = numAt(iTd);
+            const totals = { pts, reb, ast, stl, blk, tov, fgm, fga, fg3m, ftm, fta };
+
+            byKey.set(playerKey, {
+              season: CURRENT_NBA_SEASON,
+              player_key: playerKey,
+              player_id: matched?.id ?? null,
+              espn_player_id: matched?.espn_player_id ?? null,
+              player_name: fullName,
+              team_id: teamId,
+              position: matched?.position ?? null,
+              gp,
+              total_min: totalMin,
+              avg_min: avgMin,
+              pts,
+              reb,
+              ast,
+              stl,
+              blk,
+              tov,
+              fgm,
+              fga,
+              fg3m,
+              fg3a,
+              ftm,
+              fta,
+              dd,
+              td,
+              fpts_yahoo: computeYahooFpts(totals),
+              fpts_espn: computeEspnFpts(totals),
+              fpts_sleeper: computeSleeperFpts(totals, dd, td),
+            });
+          }
+
+          const rows = Array.from(byKey.values());
+          if (rows.length > 0) {
+            await repo.upsertFantasySeasonStats(rows);
+            return rows;
+          }
+        }
+      } catch {
+        // Fall through to cached DB rows
+      }
+      return repo.getFantasySeasonStats(CURRENT_NBA_SEASON);
+    },
     validate: (rows) => Array.isArray(rows) && rows.length > 0,
   });
 
@@ -753,16 +903,22 @@ export async function buildFantasySeasonPayload(options?: {
   const repo = options?.repo ?? getRepo();
   let rows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON);
 
-  const nowMs = Date.now();
-  const latestUpdatedMs = rows.reduce((max, r) => {
-    const t = Date.parse(r.updated_at || "0");
-    return Number.isFinite(t) && t > max ? t : max;
-  }, 0);
-  const isStale = rows.length === 0 || nowMs - latestUpdatedMs > 30 * 60_000;
-
-  if (options?.forceRefresh || isStale) {
-    await ingestFantasySeason(repo).catch(() => null);
+  if (options?.forceRefresh) {
+    await syncPostGameSeasonAverages(repo, { force: true }).catch(() => null);
     rows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON);
+  } else if (rows.length === 0) {
+    await syncPostGameSeasonAverages(repo, { syncIfEmpty: true }).catch(() => null);
+    rows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON);
+  } else {
+    const [games, syncState] = await Promise.all([
+      repo.getGames(30),
+      loadTelemetrySyncState(repo),
+    ]);
+    const newlyFinal = detectNewlyFinalGames(games, syncState.finalizedGameIds);
+    if (newlyFinal.length > 0) {
+      await syncPostGameSeasonAverages(repo, { games }).catch(() => null);
+      rows = await repo.getFantasySeasonStats(CURRENT_NBA_SEASON);
+    }
   }
 
   const [teams, injuries, health] = await Promise.all([

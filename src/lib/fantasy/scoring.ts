@@ -568,9 +568,24 @@ export function aggregateFantasySeason(
     }
   }
 
+  const dedupedByName = new Map<string, FantasySeasonStatRow>();
+  for (const r of rows) {
+    const gp = Math.trunc(safeNum(r.gp));
+    if (gp <= 0) continue;
+    const normKey = normalizePlayerKeyName(r.player_name);
+    const prev = dedupedByName.get(normKey);
+    if (
+      !prev ||
+      (r.updated_at ?? "") > (prev.updated_at ?? "") ||
+      ((r.updated_at ?? "") === (prev.updated_at ?? "") && r.player_key.startsWith("espn:"))
+    ) {
+      dedupedByName.set(normKey, r);
+    }
+  }
+
   const results: FantasySeasonPlayerSummary[] = [];
 
-  for (const r of rows) {
+  for (const r of dedupedByName.values()) {
     const gp = Math.trunc(safeNum(r.gp));
     if (gp <= 0) continue;
 

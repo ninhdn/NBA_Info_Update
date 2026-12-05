@@ -23,12 +23,14 @@ export async function executeWithCircuitBreaker<T>(opts: {
   fallback: () => Promise<T>;
   validate: (data: T) => boolean;
   repo?: CourtWireRepository;
+  bypassFallback?: boolean;
 }): Promise<CircuitBreakerResult<T>> {
   const repo = opts.repo ?? getRepo();
   const existing = await repo.getPipelineHealth(opts.workerName);
   const now = Date.now();
 
   const shouldUseFallbackDirectly =
+    !opts.bypassFallback &&
     existing?.active_provider === "FALLBACK" &&
     existing.fallback_until != null &&
     Date.parse(existing.fallback_until) > now;
@@ -37,36 +39,26 @@ export async function executeWithCircuitBreaker<T>(opts: {
     const start = Date.now();
     const data = await opts.fallback();
     const latencyMs = Date.now() - start;
-    if (!opts.validate(data)) {
+    if (opts.validate(data)) {
       await repo.upsertPipelineHealth({
         worker_name: opts.workerName,
         active_provider: "FALLBACK",
-        consecutive_failures: (existing?.consecutive_failures ?? 0) + 1,
+        consecutive_failures: existing?.consecutive_failures ?? 1,
         last_latency_ms: latencyMs,
         fallback_until: existing?.fallback_until ?? null,
-        last_success_at: existing?.last_success_at ?? null,
-        last_error: "Fallback payload validation failed",
+        last_success_at: new Date().toISOString(),
+        last_error: existing?.last_error ?? null,
       });
-      throw new Error(`[${opts.workerName}] Fallback payload validation failed`);
+
+      return {
+        data,
+        provider: "FALLBACK",
+        latencyMs,
+        fallbackTriggered: true,
+        error: existing?.last_error ?? undefined,
+      };
     }
-
-    await repo.upsertPipelineHealth({
-      worker_name: opts.workerName,
-      active_provider: "FALLBACK",
-      consecutive_failures: existing?.consecutive_failures ?? 1,
-      last_latency_ms: latencyMs,
-      fallback_until: existing?.fallback_until ?? null,
-      last_success_at: new Date().toISOString(),
-      last_error: existing?.last_error ?? null,
-    });
-
-    return {
-      data,
-      provider: "FALLBACK",
-      latencyMs,
-      fallbackTriggered: true,
-      error: existing?.last_error ?? undefined,
-    };
+    // If cached fallback is empty/invalid (e.g. cold empty DB), fall through to try primary()
   }
 
   let lastPrimaryError = "";

@@ -20,6 +20,7 @@ import type {
 import type {
   CourtWireRepository,
   InsertWireItemInput,
+  PlayerTelemetryPatch,
   UpsertBoxScoreInput,
   UpsertGameInput,
   UpsertInjuryInput,
@@ -27,6 +28,8 @@ import type {
   UpsertPlayerInput,
   UpsertTeamInput,
 } from "./repository";
+
+const memorySyncStateFallback = new Map<string, string>();
 
 export class SupabaseRepository implements CourtWireRepository {
   public readonly adapterName = "supabase" as const;
@@ -165,6 +168,50 @@ export class SupabaseRepository implements CourtWireRepository {
       .single();
     if (error) throw error;
     return data as Player;
+  }
+
+  async bulkUpdatePlayerTelemetry(patches: PlayerTelemetryPatch[]): Promise<number> {
+    if (patches.length === 0) return 0;
+    const now = new Date().toISOString();
+    const ids = patches.map((p) => p.player_id);
+    const { data: existingRows } = await this.client
+      .from("players")
+      .select("id, espn_player_id, team_id, jersey_number, position, is_two_way, contract_summary, season_averages")
+      .in("id", ids);
+    const existingMap = new Map(
+      ((existingRows ?? []) as Player[]).map((r) => [r.id, r]),
+    );
+
+    let updated = 0;
+    const chunkSize = 20;
+    for (let i = 0; i < patches.length; i += chunkSize) {
+      const chunk = patches.slice(i, i + chunkSize);
+      await Promise.all(
+        chunk.map(async (p) => {
+          const ex = existingMap.get(p.player_id);
+          if (!ex) return;
+          const { error } = await this.client
+            .from("players")
+            .update({
+              espn_player_id: p.espn_player_id ?? ex.espn_player_id,
+              team_id: p.team_id ?? ex.team_id,
+              jersey_number: p.jersey_number ?? ex.jersey_number,
+              position: p.position ?? ex.position,
+              is_two_way: Boolean(p.is_two_way || ex.is_two_way),
+              contract_summary: p.contract_summary
+                ? { ...ex.contract_summary, ...p.contract_summary }
+                : ex.contract_summary,
+              season_averages: p.season_averages
+                ? { ...ex.season_averages, ...p.season_averages }
+                : ex.season_averages,
+              updated_at: now,
+            })
+            .eq("id", p.player_id);
+          if (!error) updated += 1;
+        }),
+      );
+    }
+    return updated;
   }
 
   async getPlayerById(id: string): Promise<Player | null> {
@@ -566,6 +613,41 @@ export class SupabaseRepository implements CourtWireRepository {
       .limit(1000);
     if (error) throw error;
     return (data ?? []) as FantasySeasonStatRow[];
+  }
+
+  async getSyncState<T>(key: string): Promise<T | null> {
+    try {
+      const { data, error } = await this.client
+        .from("scheduler_state")
+        .select("value")
+        .eq("key", key)
+        .maybeSingle();
+      if (error || !data) {
+        const mem = memorySyncStateFallback.get(key);
+        return mem ? (JSON.parse(mem) as T) : null;
+      }
+      return data.value as T;
+    } catch {
+      const mem = memorySyncStateFallback.get(key);
+      return mem ? (JSON.parse(mem) as T) : null;
+    }
+  }
+
+  async setSyncState<T>(key: string, value: T): Promise<void> {
+    const serialized = JSON.stringify(value);
+    memorySyncStateFallback.set(key, serialized);
+    try {
+      await this.client.from("scheduler_state").upsert(
+        {
+          key,
+          value,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "key" },
+      );
+    } catch {
+      // Fallback already persisted in memorySyncStateFallback
+    }
   }
 
   async getDbStats(): Promise<DbStats> {

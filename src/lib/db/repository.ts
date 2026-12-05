@@ -41,6 +41,17 @@ export interface UpsertPlayerInput {
   season_averages?: Player["season_averages"];
 }
 
+export interface PlayerTelemetryPatch {
+  player_id: string;
+  espn_player_id?: number | null;
+  team_id?: string | null;
+  jersey_number?: string | null;
+  position?: string | null;
+  is_two_way?: boolean;
+  contract_summary?: Player["contract_summary"];
+  season_averages?: Player["season_averages"];
+}
+
 export interface UpsertGameInput {
   game_id: string;
   espn_event_id?: string | null;
@@ -125,7 +136,7 @@ export interface UpsertPipelineHealthInput {
 }
 
 export interface CourtWireRepository {
-  readonly adapterName: "sqlite" | "supabase";
+  readonly adapterName: "sqlite" | "supabase" | "d1";
 
   // Teams & Standings
   upsertTeams(teams: UpsertTeamInput[]): Promise<void>;
@@ -135,6 +146,7 @@ export interface CourtWireRepository {
 
   // Players
   upsertPlayer(player: UpsertPlayerInput): Promise<Player>;
+  bulkUpdatePlayerTelemetry(patches: PlayerTelemetryPatch[]): Promise<number>;
   getPlayerById(id: string): Promise<Player | null>;
   getPlayerByEspnId(espnPlayerId: number): Promise<Player | null>;
   findPlayerByName(fullName: string, teamId?: string | null): Promise<Player | null>;
@@ -190,6 +202,10 @@ export interface CourtWireRepository {
   upsertPipelineHealth(input: UpsertPipelineHealthInput): Promise<PipelineHealth>;
   getPipelineHealth(workerName: string): Promise<PipelineHealth | null>;
   getAllPipelineHealth(): Promise<PipelineHealth[]>;
+
+  // Sync State
+  getSyncState<T>(key: string): Promise<T | null>;
+  setSyncState<T>(key: string, value: T): Promise<void>;
 
   // Diagnostics
   getDbStats(): Promise<DbStats>;

@@ -1,7 +1,7 @@
 import { CourtWireShell } from "@/components/CourtWireShell";
-import { ensureBootstrapped, getServerTimestampMs } from "@/lib/bootstrap";
+import { ensureBootstrapped } from "@/lib/bootstrap";
 import { getRepo } from "@/lib/db";
-import { getCachedPlaysForGame, ingestGameBoxScore } from "@/lib/ingest/boxscore";
+import { getCachedPlaysForGameAsync, ingestGameBoxScore } from "@/lib/ingest/boxscore";
 import { getSchedulerStatus } from "@/lib/orchestrator/scheduler";
 
 export const runtime = "nodejs";
@@ -11,9 +11,8 @@ export default async function HomePage() {
   await ensureBootstrapped();
   const repo = getRepo();
 
-  const [games, wireItems, workers] = await Promise.all([
+  const [games, workers] = await Promise.all([
     repo.getGames(30),
-    repo.getWireItems({ limit: 60 }),
     repo.getAllPipelineHealth(),
   ]);
 
@@ -24,7 +23,7 @@ export default async function HomePage() {
     null;
 
   let boxScores = featuredGame ? await repo.getBoxScoresForGame(featuredGame.game_id) : [];
-  let plays = featuredGame ? getCachedPlaysForGame(featuredGame.game_id) : [];
+  let plays = featuredGame ? await getCachedPlaysForGameAsync(featuredGame.game_id) : [];
 
   if (featuredGame && featuredGame.status !== "SCHEDULED" && boxScores.length === 0) {
     const res = await ingestGameBoxScore(featuredGame, repo).catch(() => null);
@@ -44,7 +43,6 @@ export default async function HomePage() {
       ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
       : 42;
   const anyFallback = workers.some((w) => w.active_provider === "FALLBACK");
-  const initialNowMs = getServerTimestampMs();
 
   return (
     <CourtWireShell
@@ -53,11 +51,9 @@ export default async function HomePage() {
       initialBoxScores={boxScores}
       initialInjuries={injuries}
       initialPlays={plays.slice(-30).reverse()}
-      initialWireItems={wireItems}
       initialLatencyMs={avgLatencyMs}
       initialSchedulerMode={getSchedulerStatus().mode}
       initialProvider={anyFallback ? "FALLBACK" : "PRIMARY"}
-      initialNowMs={initialNowMs}
     />
   );
 }

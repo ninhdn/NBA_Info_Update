@@ -19,6 +19,30 @@ export class HttpStatusError extends Error {
   }
 }
 
+function buildHeadersForUrl(targetUrl: string, customHeaders?: Record<string, string>): Record<string, string> {
+  let host = "";
+  try {
+    host = new URL(targetUrl).hostname.toLowerCase();
+  } catch {
+    host = "";
+  }
+
+  if (host.endsWith("espn.com")) {
+    return {
+      "User-Agent": BROWSER_HEADERS["User-Agent"],
+      Accept: BROWSER_HEADERS.Accept,
+      "Accept-Language": BROWSER_HEADERS["Accept-Language"],
+      Referer: "https://www.espn.com/",
+      ...(customHeaders ?? {}),
+    };
+  }
+
+  return {
+    ...BROWSER_HEADERS,
+    ...(customHeaders ?? {}),
+  };
+}
+
 export async function fetchWithHeaders(
   url: string,
   options?: {
@@ -27,14 +51,26 @@ export async function fetchWithHeaders(
   },
 ): Promise<Response> {
   const timeoutMs = options?.timeoutMs ?? 6000;
-  const response = await fetch(url, {
-    headers: {
-      ...BROWSER_HEADERS,
-      ...(options?.headers ?? {}),
-    },
-    signal: AbortSignal.timeout(timeoutMs),
-    cache: "no-store",
-  });
+  const doFetch = (targetUrl: string) =>
+    fetch(targetUrl, {
+      headers: buildHeadersForUrl(targetUrl, options?.headers),
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+
+  let response = await doFetch(url);
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const isBlockedOrHtml =
+    (!response.ok && (response.status === 403 || response.status === 429)) ||
+    contentType.includes("text/html");
+
+  if (isBlockedOrHtml && url.startsWith("https://site.api.espn.com/")) {
+    const mirrorUrl = url.replace("https://site.api.espn.com/", "https://site.web.api.espn.com/");
+    response = await doFetch(mirrorUrl);
+  } else if (isBlockedOrHtml && url.startsWith("https://site.web.api.espn.com/apis/site/v2/")) {
+    const mirrorUrl = url.replace("https://site.web.api.espn.com/", "https://site.api.espn.com/");
+    response = await doFetch(mirrorUrl);
+  }
 
   if (!response.ok) {
     throw new HttpStatusError(response.status, url);

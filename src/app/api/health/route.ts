@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { ensureBootstrapped } from "@/lib/bootstrap";
+import { isCloudflareRuntime } from "@/lib/cloudflare/env";
 import { getRepo } from "@/lib/db";
+import { getTelemetryPolicySnapshot } from "@/lib/ingest/player-telemetry";
 import { getSchedulerStatus } from "@/lib/orchestrator/scheduler";
 import { getRealtimeHub } from "@/lib/realtime/hub";
 import { getReplayState } from "@/lib/realtime/replay";
-import { getLastWatchdogReport } from "@/lib/watchdog";
+import { getLastWatchdogReportAsync } from "@/lib/watchdog";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,14 +19,17 @@ const CORE_WORKERS = [
   "standings",
   "fantasy_round",
   "fantasy_season",
+  "player_contracts",
 ];
 
 export async function GET() {
   await ensureBootstrapped();
   const repo = getRepo();
-  const [workers, stats] = await Promise.all([
+  const [workers, stats, watchdogReport, telemetryPolicy] = await Promise.all([
     repo.getAllPipelineHealth(),
     repo.getDbStats(),
+    getLastWatchdogReportAsync(),
+    getTelemetryPolicySnapshot(repo),
   ]);
 
   const workerMap = new Map(workers.map((w) => [w.worker_name, w]));
@@ -52,6 +57,7 @@ export async function GET() {
   return NextResponse.json({
     status: "OK",
     timestamp: new Date().toISOString(),
+    runtime: isCloudflareRuntime() ? "cloudflare-workers" : "nodejs",
     dbAdapter: repo.adapterName,
     scheduler: getSchedulerStatus(),
     replay: getReplayState(),
@@ -59,6 +65,7 @@ export async function GET() {
     avgLatencyMs,
     counts: stats,
     workers: detailedWorkers,
-    watchdog: getLastWatchdogReport(),
+    watchdog: watchdogReport,
+    telemetryPolicy,
   });
 }

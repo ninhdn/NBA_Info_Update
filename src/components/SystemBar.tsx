@@ -42,6 +42,7 @@ export function SystemBar({
     { href: "/fantasy", label: "FANTASY" },
     { href: "/standings", label: "STANDINGS" },
     { href: "/injuries", label: "INJURIES" },
+    { href: "/news", label: "NEWS" },
   ];
 
   return (
@@ -64,7 +65,10 @@ export function SystemBar({
           <span>COURT//WIRE</span>
         </Link>
 
-        <nav aria-label="Primary navigation" className="flex items-center gap-0.5 sm:gap-2 min-w-0">
+        <nav
+          aria-label="Primary navigation"
+          className="flex items-center gap-0.5 sm:gap-2 min-w-0 overflow-x-auto cw-scroll"
+        >
           {navLinks.map((link) => {
             const active =
               link.href === "/" ? pathname === "/" : pathname.startsWith(link.href);
@@ -72,7 +76,8 @@ export function SystemBar({
               <Link
                 key={link.href}
                 href={link.href}
-                className={`px-1 sm:px-2 py-1 text-[10px] sm:text-[11px] font-semibold tracking-wider uppercase transition-colors border-b-2 whitespace-nowrap ${
+                data-testid={`nav-link-${link.label.toLowerCase()}`}
+                className={`shrink-0 px-1 sm:px-2 py-1 text-[10px] sm:text-[11px] font-semibold tracking-wider uppercase transition-colors border-b-2 whitespace-nowrap ${
                   active
                     ? "text-[#F3F5F8] border-[#3B82F6]"
                     : "text-[#9BA3B0] border-transparent hover:text-[#F5F5F8]"

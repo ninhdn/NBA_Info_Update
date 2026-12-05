@@ -1,0 +1,2 @@
+ALTER TABLE injury_reports ADD COLUMN IF NOT EXISTS source_url TEXT;
+ALTER TABLE wire_items ADD COLUMN IF NOT EXISTS source_url TEXT;

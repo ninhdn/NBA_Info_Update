@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+:root {
+  --cw-canvas: #090a0c;
+  --cw-panel: #111317;
+  --cw-elevated: #181b20;
+  --cw-border: #23272f;
+  --cw-border-active: #323844;
+  --cw-text: #f3f5f8;
+  --cw-text-secondary: #9ba3b0;
+  --cw-text-muted: #636b78;
+  --cw-live: #ef4444;
+  --cw-positive: #22c55e;
+  --cw-clutch: #f59e0b;
+  --cw-info: #3b82f6;
+}
+
+@theme inline {
+  --color-background: var(--cw-canvas);
+  --color-foreground: var(--cw-text);
+  --font-display: var(--font-archivo), sans-serif;
+  --font-sans: var(--font-inter), sans-serif;
+  --font-mono: var(--font-jetbrains-mono), monospace;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--cw-border);
+}
+
+html,
+body {
+  background-color: var(--cw-canvas);
+  color: var(--cw-text);
+  font-family: var(--font-inter), -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-archivo), sans-serif;
+}
+
+.font-mono-num {
+  font-family: var(--font-jetbrains-mono), monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes flashUpdate {
+  0% {
+    background-color: rgba(59, 130, 246, 0.34);
+    color: #ffffff;
+  }
+  45% {
+    background-color: rgba(34, 197, 94, 0.22);
+    color: #f3f5f8;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.flash-update {
+  animation: flashUpdate 900ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Precision thin scrollbars for broadcast terminal */
+.cw-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.cw-scroll::-webkit-scrollbar-track {
+  background: #0d0f12;
+}
+
+.cw-scroll::-webkit-scrollbar-thumb {
+  background: #2b303a;
+  border-radius: 2px;
+}
+
+.cw-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3d4452;
+}

@@ -230,6 +230,21 @@ async function fetchEspnNews(): Promise<RawWireCandidate[]> {
   return out;
 }
 
+async function hashWireCandidates(candidates: RawWireCandidate[]): Promise<string> {
+  const canonical = candidates
+    .map((c) => [c.source, c.rawText, c.sourceUrl ?? "", c.eventDate ?? ""])
+    .sort((a, b) => {
+      const ka = `${a[0]}|${a[1]}|${a[2]}|${a[3]}`;
+      const kb = `${b[0]}|${b[1]}|${b[2]}|${b[3]}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  const encoded = new TextEncoder().encode(JSON.stringify(canonical));
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export async function ingestInsiderWire(repo: CourtWireRepository = getRepo()): Promise<{
   processed: number;
   created: number;
@@ -261,6 +276,25 @@ export async function ingestInsiderWire(repo: CourtWireRepository = getRepo()): 
     validate: (items) => Array.isArray(items) && items.length > 0,
   });
 
+  const currentHash = await hashWireCandidates(result.data);
+  const savedHash = await repo
+    .getSyncState<{ hash?: string }>("wire:last_hash")
+    .catch(() => null);
+  if (result.data.length > 0 && savedHash?.hash === currentHash) {
+    const existingItems = await repo.getWireItems({ limit: 50 });
+    if (existingItems.length > 0) {
+      return {
+        processed: result.data.length,
+        created: 0,
+        deduplicated: result.data.length,
+        provider: result.provider,
+        latencyMs: result.latencyMs,
+        items: existingItems,
+      };
+    }
+  }
+
+  const allPlayers = await repo.getAllPlayers();
   let created = 0;
   let deduplicated = 0;
   for (const candidate of result.data) {
@@ -270,10 +304,21 @@ export async function ingestInsiderWire(repo: CourtWireRepository = getRepo()): 
       publishedAt: candidate.publishedAt,
       eventDate: candidate.eventDate,
       relatedTeams: candidate.relatedTeams,
+      prefetchedPlayers: allPlayers,
       repo,
     });
     if (res.deduplicated) deduplicated += 1;
     else created += 1;
+  }
+
+  if (result.data.length > 0) {
+    await repo
+      .setSyncState("wire:last_hash", {
+        hash: currentHash,
+        count: result.data.length,
+        updatedAt: new Date().toISOString(),
+      })
+      .catch(() => null);
   }
 
   return {

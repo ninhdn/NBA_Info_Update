@@ -475,16 +475,54 @@ export async function ingestGameBoxScore(
   });
 
   const payload = result.data;
+  const allPlayers = await repo.getAllPlayers();
+  const byNbaId = new Map<number, Player>();
+  const byEspnId = new Map<number, Player>();
+  const byTeamAndName = new Map<string, Player>();
+  const byName = new Map<string, Player>();
+
+  const registerPlayer = (p: Player) => {
+    if (p.nba_player_id != null) byNbaId.set(p.nba_player_id, p);
+    if (p.espn_player_id != null) byEspnId.set(p.espn_player_id, p);
+    const normName = p.full_name.trim().toLowerCase();
+    if (p.team_id) byTeamAndName.set(`${p.team_id}:${normName}`, p);
+    if (!byName.has(normName)) byName.set(normName, p);
+  };
+  for (const p of allPlayers) registerPlayer(p);
+
   const upserts: UpsertBoxScoreInput[] = [];
   for (const a of payload.athletes) {
-    const player = await repo.upsertPlayer({
-      nba_player_id: a.nbaPlayerId ?? null,
-      espn_player_id: a.espnPlayerId ?? null,
-      team_id: a.teamId,
-      full_name: a.fullName,
-      jersey_number: a.jersey,
-      position: a.position,
-    });
+    const trimmedName = a.fullName.trim();
+    const normName = trimmedName.toLowerCase();
+    let matched: Player | undefined;
+    if (a.nbaPlayerId != null) matched = byNbaId.get(a.nbaPlayerId);
+    if (!matched && a.espnPlayerId != null) matched = byEspnId.get(a.espnPlayerId);
+    if (!matched && trimmedName) {
+      matched = byTeamAndName.get(`${a.teamId}:${normName}`) ?? byName.get(normName);
+    }
+
+    let player: Player;
+    if (
+      !matched ||
+      (a.nbaPlayerId ?? matched.nba_player_id) !== matched.nba_player_id ||
+      (a.espnPlayerId ?? matched.espn_player_id) !== matched.espn_player_id ||
+      (a.teamId ?? matched.team_id) !== matched.team_id ||
+      trimmedName !== matched.full_name ||
+      (a.jersey ?? matched.jersey_number) !== matched.jersey_number ||
+      (a.position ?? matched.position) !== matched.position
+    ) {
+      player = await repo.upsertPlayer({
+        nba_player_id: a.nbaPlayerId ?? null,
+        espn_player_id: a.espnPlayerId ?? null,
+        team_id: a.teamId,
+        full_name: a.fullName,
+        jersey_number: a.jersey,
+        position: a.position,
+      });
+      registerPlayer(player);
+    } else {
+      player = matched;
+    }
 
     upserts.push({
       game_id: game.game_id,

@@ -9,34 +9,17 @@ import { runWatchdogAudit } from "../src/lib/watchdog";
 import openNextHandler from "../.open-next/worker.js";
 /* eslint-enable @typescript-eslint/ban-ts-comment */
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function handleScheduledCron(cron: string): Promise<Record<string, unknown>> {
-  if (cron === "* * * * *") {
-    const first = await runSchedulerTick();
-    const subTicks: Array<{ mode: string; ranWorkers: string[] }> = [
-      { mode: first.evaluation.mode, ranWorkers: first.ranWorkers },
-    ];
-
-    if (first.evaluation.mode === "LIVE_WINDOW") {
-      // Sub-minute 15s live cadence within the 1-minute Cloudflare Cron window
-      for (let i = 0; i < 2; i++) {
-        await sleep(15_000);
-        const sub = await runSchedulerTick();
-        subTicks.push({ mode: sub.evaluation.mode, ranWorkers: sub.ranWorkers });
-      }
-    }
-
+  if (cron === "* * * * *" || cron === "*/2 * * * *") {
+    const tick = await runSchedulerTick();
     return {
       cron,
-      mode: subTicks[subTicks.length - 1]?.mode ?? first.evaluation.mode,
-      ticks: subTicks,
+      mode: tick.evaluation.mode,
+      ticks: [{ mode: tick.evaluation.mode, ranWorkers: tick.ranWorkers }],
     };
   }
 
-  if (cron === "*/10 * * * *") {
+  if (cron === "*/10 * * * *" || cron === "*/15 * * * *") {
     await ensureBootstrapped();
     const report = await runWatchdogAudit();
     return {

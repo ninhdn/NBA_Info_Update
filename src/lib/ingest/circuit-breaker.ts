@@ -70,15 +70,24 @@ export async function executeWithCircuitBreaker<T>(opts: {
       if (!opts.validate(data)) {
         throw new Error(`Primary schema validation failed for ${opts.workerName}`);
       }
-      await repo.upsertPipelineHealth({
-        worker_name: opts.workerName,
-        active_provider: "PRIMARY",
-        consecutive_failures: 0,
-        last_latency_ms: latencyMs,
-        fallback_until: null,
-        last_success_at: new Date().toISOString(),
-        last_error: null,
-      });
+      const shouldSkipHealthWrite =
+        existing?.active_provider === "PRIMARY" &&
+        existing.consecutive_failures === 0 &&
+        existing.last_error == null &&
+        existing.last_success_at != null &&
+        Date.now() - Date.parse(existing.last_success_at) < 15 * 60_000;
+
+      if (!shouldSkipHealthWrite) {
+        await repo.upsertPipelineHealth({
+          worker_name: opts.workerName,
+          active_provider: "PRIMARY",
+          consecutive_failures: 0,
+          last_latency_ms: latencyMs,
+          fallback_until: null,
+          last_success_at: new Date().toISOString(),
+          last_error: null,
+        });
+      }
       return {
         data,
         provider: "PRIMARY",

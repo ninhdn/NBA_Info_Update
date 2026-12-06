@@ -1,4 +1,5 @@
 import { isCloudflareRuntime } from "@/lib/cloudflare/env";
+import { readEdgeState } from "@/lib/cloudflare/state";
 import { getRepo } from "@/lib/db";
 import { ensureSchedulerStarted, getSchedulerStatus } from "@/lib/orchestrator/scheduler";
 import { getRealtimeHub } from "@/lib/realtime/hub";
@@ -8,7 +9,9 @@ import type { LiveStreamEvent } from "@/lib/types";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-async function buildHeartbeat(): Promise<LiveStreamEvent> {
+type HeartbeatEvent = Extract<LiveStreamEvent, { type: "heartbeat" }>;
+
+async function buildHeartbeat(): Promise<HeartbeatEvent> {
   const repo = getRepo();
   const workers = await repo.getAllPipelineHealth();
   const latencies = workers.map((w) => w.last_latency_ms).filter((n) => n > 0);
@@ -42,6 +45,8 @@ export async function GET(request: Request) {
       const startedAt = Date.now();
       let lastSeenGameUpdatedAt = "";
       let lastSeenWirePublishedAt = "";
+      let lastSeenLiveVersion = "";
+      let cachedHeartbeat: HeartbeatEvent | null = null;
 
       const sendRaw = (text: string) => {
         if (closed) return;
@@ -58,9 +63,20 @@ export async function GET(request: Request) {
 
       const unsubscribe = hub.subscribe(send);
 
-      const pollCloudflareChanges = async () => {
-        if (closed) return;
+      const pollCloudflareChanges = async (): Promise<boolean> => {
+        if (closed) return false;
         try {
+          const liveVer = await readEdgeState<{ updatedAt?: string }>("live:version").catch(
+            () => null,
+          );
+          if (
+            liveVer?.updatedAt &&
+            lastSeenLiveVersion &&
+            liveVer.updatedAt === lastSeenLiveVersion
+          ) {
+            return false;
+          }
+
           const repo = getRepo();
           const [games, wire] = await Promise.all([
             repo.getGames(15),
@@ -84,20 +100,37 @@ export async function GET(request: Request) {
             }
           }
           if (newestWire) lastSeenWirePublishedAt = newestWire;
+          if (liveVer?.updatedAt) {
+            lastSeenLiveVersion = liveVer.updatedAt;
+          }
+          return true;
         } catch {
           // Best-effort change polling
+          return false;
         }
       };
 
-      const intervalMs = onCloudflare ? 5_000 : 10_000;
+      const intervalMs = onCloudflare ? 15_000 : 10_000;
       const timer = setInterval(() => {
         if (onCloudflare && Date.now() - startedAt >= 50_000) {
           doCleanup();
           return;
         }
-        void buildHeartbeat().then(send);
         if (onCloudflare) {
-          void pollCloudflareChanges();
+          void pollCloudflareChanges().then((changed) => {
+            if (changed || !cachedHeartbeat) {
+              return buildHeartbeat().then((hb) => {
+                cachedHeartbeat = hb;
+                send(hb);
+              });
+            }
+            send({ ...cachedHeartbeat, timestamp: new Date().toISOString() });
+          });
+        } else {
+          void buildHeartbeat().then((hb) => {
+            cachedHeartbeat = hb;
+            send(hb);
+          });
         }
       }, intervalMs);
 
@@ -117,12 +150,15 @@ export async function GET(request: Request) {
       request.signal.addEventListener("abort", doCleanup, { once: true });
 
       if (onCloudflare) {
-        sendRaw("retry: 3000\n\n");
+        sendRaw("retry: 5000\n\n");
         void pollCloudflareChanges();
       }
 
       // Send initial heartbeat immediately
-      void buildHeartbeat().then(send);
+      void buildHeartbeat().then((hb) => {
+        cachedHeartbeat = hb;
+        send(hb);
+      });
     },
     cancel() {
       cleanup?.();

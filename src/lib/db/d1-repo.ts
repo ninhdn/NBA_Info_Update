@@ -237,6 +237,16 @@ export class D1Repository implements CourtWireRepository {
         streak = COALESCE(?, streak),
         updated_at = ?
       WHERE id = ?
+        AND (
+          COALESCE(?, wins) IS NOT wins
+          OR COALESCE(?, losses) IS NOT losses
+          OR COALESCE(?, win_pct) IS NOT win_pct
+          OR COALESCE(?, games_back) IS NOT games_back
+          OR COALESCE(?, ortg) IS NOT ortg
+          OR COALESCE(?, drtg) IS NOT drtg
+          OR COALESCE(?, last_10) IS NOT last_10
+          OR COALESCE(?, streak) IS NOT streak
+        )
     `);
     const statements = teams.map((t) =>
       stmt.bind(
@@ -250,6 +260,14 @@ export class D1Repository implements CourtWireRepository {
         t.streak ?? null,
         now,
         t.id,
+        t.wins ?? null,
+        t.losses ?? null,
+        t.win_pct ?? null,
+        t.games_back ?? null,
+        t.ortg ?? null,
+        t.drtg ?? null,
+        t.last_10 ?? null,
+        t.streak ?? null,
       ),
     );
     await this.batchChunked(statements);
@@ -447,12 +465,28 @@ export class D1Repository implements CourtWireRepository {
     const now = new Date().toISOString();
 
     const { results } = await this.db
-      .prepare("SELECT id, contract_summary, season_averages FROM players")
-      .all<{ id: string; contract_summary: string; season_averages: string }>();
+      .prepare(
+        "SELECT id, espn_player_id, team_id, jersey_number, position, is_two_way, contract_summary, season_averages FROM players",
+      )
+      .all<{
+        id: string;
+        espn_player_id: number | null;
+        team_id: string | null;
+        jersey_number: string | null;
+        position: string | null;
+        is_two_way: number | boolean;
+        contract_summary: string;
+        season_averages: string;
+      }>();
     const existingMap = new Map(
       (results ?? []).map((r) => [
         String(r.id),
         {
+          espn_player_id: r.espn_player_id != null ? Number(r.espn_player_id) : null,
+          team_id: r.team_id != null ? String(r.team_id) : null,
+          jersey_number: r.jersey_number != null ? String(r.jersey_number) : null,
+          position: r.position != null ? String(r.position) : null,
+          is_two_way: Boolean(r.is_two_way),
           contract_summary: safeJsonParse<Record<string, unknown>>(r.contract_summary, {}),
           season_averages: safeJsonParse<Record<string, unknown>>(r.season_averages, {}),
         },
@@ -482,6 +516,23 @@ export class D1Repository implements CourtWireRepository {
       const mergedSeason = p.season_averages
         ? { ...existing.season_averages, ...p.season_averages }
         : existing.season_averages;
+
+      const nextEspnId = p.espn_player_id ?? existing.espn_player_id;
+      const nextTeamId = p.team_id ?? existing.team_id;
+      const nextJersey = p.jersey_number ?? existing.jersey_number;
+      const nextPosition = p.position ?? existing.position;
+      const nextTwoWay = Boolean(p.is_two_way) || existing.is_two_way;
+
+      const unchanged =
+        nextEspnId === existing.espn_player_id &&
+        nextTeamId === existing.team_id &&
+        nextJersey === existing.jersey_number &&
+        nextPosition === existing.position &&
+        nextTwoWay === existing.is_two_way &&
+        stableJsonStringify(existing.contract_summary) === stableJsonStringify(mergedContract) &&
+        stableJsonStringify(existing.season_averages) === stableJsonStringify(mergedSeason);
+
+      if (unchanged) continue;
 
       statements.push(
         stmt.bind(
@@ -1076,7 +1127,11 @@ export class D1Repository implements CourtWireRepository {
         ON CONFLICT(semantic_hash) DO UPDATE SET
           headline_vi = excluded.headline_vi,
           summary_vi = excluded.summary_vi,
-          source_url = COALESCE(excluded.source_url, wire_items.source_url)`,
+          source_url = COALESCE(excluded.source_url, wire_items.source_url)
+        WHERE
+          excluded.headline_vi IS NOT wire_items.headline_vi
+          OR excluded.summary_vi IS NOT wire_items.summary_vi
+          OR COALESCE(excluded.source_url, wire_items.source_url) IS NOT wire_items.source_url`,
       )
       .bind(
         id,
@@ -1497,11 +1552,13 @@ export class D1Repository implements CourtWireRepository {
   async getCachedFantasyFinalGameIds(roundNumber: number): Promise<string[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT DISTINCT l.game_id as game_id
-         FROM fantasy_round_logs l
-         JOIN fantasy_round_games g
-           ON g.round_number = l.round_number AND g.game_id = l.game_id
-         WHERE l.round_number = ? AND g.status = 'FINAL'`,
+        `SELECT g.game_id as game_id
+         FROM fantasy_round_games g
+         WHERE g.round_number = ? AND g.status = 'FINAL'
+           AND EXISTS (
+             SELECT 1 FROM fantasy_round_logs l
+             WHERE l.round_number = g.round_number AND l.game_id = g.game_id
+           )`,
       )
       .bind(roundNumber)
       .all<{ game_id: string }>();
@@ -1545,6 +1602,32 @@ export class D1Repository implements CourtWireRepository {
         fpts_espn = excluded.fpts_espn,
         fpts_sleeper = excluded.fpts_sleeper,
         updated_at = excluded.updated_at
+      WHERE
+        COALESCE(excluded.player_id, fantasy_season_stats.player_id) IS NOT fantasy_season_stats.player_id
+        OR COALESCE(excluded.espn_player_id, fantasy_season_stats.espn_player_id) IS NOT fantasy_season_stats.espn_player_id
+        OR excluded.player_name IS NOT fantasy_season_stats.player_name
+        OR excluded.team_id IS NOT fantasy_season_stats.team_id
+        OR COALESCE(excluded.position, fantasy_season_stats.position) IS NOT fantasy_season_stats.position
+        OR excluded.gp IS NOT fantasy_season_stats.gp
+        OR excluded.total_min IS NOT fantasy_season_stats.total_min
+        OR excluded.avg_min IS NOT fantasy_season_stats.avg_min
+        OR excluded.pts IS NOT fantasy_season_stats.pts
+        OR excluded.reb IS NOT fantasy_season_stats.reb
+        OR excluded.ast IS NOT fantasy_season_stats.ast
+        OR excluded.stl IS NOT fantasy_season_stats.stl
+        OR excluded.blk IS NOT fantasy_season_stats.blk
+        OR excluded.tov IS NOT fantasy_season_stats.tov
+        OR excluded.fgm IS NOT fantasy_season_stats.fgm
+        OR excluded.fga IS NOT fantasy_season_stats.fga
+        OR excluded.fg3m IS NOT fantasy_season_stats.fg3m
+        OR excluded.fg3a IS NOT fantasy_season_stats.fg3a
+        OR excluded.ftm IS NOT fantasy_season_stats.ftm
+        OR excluded.fta IS NOT fantasy_season_stats.fta
+        OR excluded.dd IS NOT fantasy_season_stats.dd
+        OR excluded.td IS NOT fantasy_season_stats.td
+        OR excluded.fpts_yahoo IS NOT fantasy_season_stats.fpts_yahoo
+        OR excluded.fpts_espn IS NOT fantasy_season_stats.fpts_espn
+        OR excluded.fpts_sleeper IS NOT fantasy_season_stats.fpts_sleeper
     `);
     const statements = rows.map((r) =>
       stmt.bind(

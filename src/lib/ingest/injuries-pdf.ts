@@ -5,7 +5,7 @@ import type { CourtWireRepository } from "@/lib/db/repository";
 import { executeWithCircuitBreaker } from "@/lib/ingest/circuit-breaker";
 import { fetchBufferWithHeaders, fetchJsonWithHeaders, fetchWithHeaders } from "@/lib/ingest/http";
 import { normalizeInjuryStatus } from "@/lib/ingest/stats";
-import type { InjuryReport, InjuryStatus } from "@/lib/types";
+import type { InjuryReport, InjuryStatus, Player } from "@/lib/types";
 
 interface ParsedInjuryEntry {
   reportDate: string;
@@ -460,7 +460,6 @@ async function hashInjuryEntries(entries: ParsedInjuryEntry[]): Promise<string> 
       e.status,
       e.injuryDetail,
       e.sourceName,
-      e.sourceUrl ?? "",
       e.isTwoWay ? 1 : 0,
     ])
     .sort((a, b) => {
@@ -625,13 +624,38 @@ export async function ingestInjuries(repo: CourtWireRepository = getRepo()): Pro
     }
   }
 
+  const allPlayers = await repo.getAllPlayers();
+  const byTeamAndName = new Map<string, Player>();
+  const byName = new Map<string, Player>();
+  const registerPlayer = (p: Player) => {
+    const normName = p.full_name.trim().toLowerCase();
+    if (p.team_id) byTeamAndName.set(`${p.team_id}:${normName}`, p);
+    if (!byName.has(normName)) byName.set(normName, p);
+  };
+  for (const p of allPlayers) registerPlayer(p);
+
   const upserts = [];
   for (const e of mergedEntries) {
-    const player = await repo.upsertPlayer({
-      team_id: e.teamId,
-      full_name: e.playerName,
-      is_two_way: e.isTwoWay,
-    });
+    const trimmedName = e.playerName.trim();
+    const normName = trimmedName.toLowerCase();
+    const matched = byTeamAndName.get(`${e.teamId}:${normName}`) ?? byName.get(normName);
+    let player: Player;
+    if (
+      !matched ||
+      matched.team_id !== e.teamId ||
+      matched.full_name !== trimmedName ||
+      (Boolean(e.isTwoWay) && !matched.is_two_way)
+    ) {
+      player = await repo.upsertPlayer({
+        team_id: e.teamId,
+        full_name: e.playerName,
+        is_two_way: e.isTwoWay,
+      });
+      registerPlayer(player);
+    } else {
+      player = matched;
+    }
+
     upserts.push({
       player_id: player.id,
       team_id: e.teamId,

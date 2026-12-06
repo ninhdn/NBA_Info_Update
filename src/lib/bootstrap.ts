@@ -36,6 +36,14 @@ export async function ensureBootstrapped(): Promise<void> {
 
   globalForBootstrap.__courtWireBootstrapPromise = (async () => {
     const repo = getRepo();
+    const readyMarker = await repo
+      .getSyncState<{ ready?: boolean }>("bootstrap:ready")
+      .catch(() => null);
+    if (readyMarker?.ready) {
+      globalForBootstrap.__courtWireBootstrapped = true;
+      return;
+    }
+
     const stats = await repo.getDbStats();
 
     if (stats.games === 0 || stats.box_scores === 0 || stats.wire_items === 0) {
@@ -100,6 +108,13 @@ export async function ensureBootstrapped(): Promise<void> {
           lastSeasonAvgTriggerGameId: "bootstrap",
         }).catch(() => null);
       }
+    }
+
+    const finalStats = stats.games > 0 ? stats : await repo.getDbStats().catch(() => stats);
+    if (finalStats.games > 0) {
+      await repo
+        .setSyncState("bootstrap:ready", { ready: true, at: new Date().toISOString() })
+        .catch(() => null);
     }
 
     globalForBootstrap.__courtWireBootstrapped = true;

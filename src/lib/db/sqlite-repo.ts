@@ -383,9 +383,13 @@ export class SqliteRepository implements CourtWireRepository {
       CREATE INDEX IF NOT EXISTS idx_wire_published ON wire_items(published_at DESC);
       CREATE INDEX IF NOT EXISTS idx_injuries_date ON injury_reports(report_date DESC);
       CREATE INDEX IF NOT EXISTS idx_players_name ON players(full_name);
+      CREATE INDEX IF NOT EXISTS idx_players_lower_name_team ON players(LOWER(full_name), team_id);
+      CREATE INDEX IF NOT EXISTS idx_players_lower_name ON players(LOWER(full_name));
       CREATE INDEX IF NOT EXISTS idx_fantasy_games_round_date ON fantasy_round_games(round_number, game_date);
       CREATE INDEX IF NOT EXISTS idx_fantasy_logs_round_team ON fantasy_round_logs(round_number, team_id);
+      CREATE INDEX IF NOT EXISTS idx_fantasy_logs_round_game ON fantasy_round_logs(round_number, game_id);
       CREATE INDEX IF NOT EXISTS idx_fantasy_season_team ON fantasy_season_stats(season, team_id);
+      CREATE INDEX IF NOT EXISTS idx_injuries_player ON injury_reports(player_id);
     `);
     this.migrateSchema();
   }

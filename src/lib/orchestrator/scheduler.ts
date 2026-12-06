@@ -192,8 +192,36 @@ export async function runSchedulerTick(options?: {
     const now = Date.now();
     const force = Boolean(options?.force);
 
+    const effectiveScoreboardInterval = onCloudflare
+      ? evaluation.mode === "LIVE_WINDOW"
+        ? 2 * 60_000
+        : evaluation.mode === "PREGAME_WARMUP"
+          ? 5 * 60_000
+          : evaluation.scoreboardIntervalMs
+      : evaluation.scoreboardIntervalMs;
+    const effectiveStandingsInterval = onCloudflare ? 60 * 60_000 : 30 * 60_000;
+    const effectiveInjuriesInterval = onCloudflare
+      ? evaluation.mode === "PREGAME_WARMUP"
+        ? 10 * 60_000
+        : evaluation.mode === "LIVE_WINDOW"
+          ? 15 * 60_000
+          : 30 * 60_000
+      : evaluation.injuriesIntervalMs;
+    const effectiveWireInterval = onCloudflare
+      ? evaluation.mode === "LIVE_WINDOW"
+        ? 5 * 60_000
+        : 10 * 60_000
+      : evaluation.wireIntervalMs;
+    const fantasyInterval = onCloudflare
+      ? evaluation.mode === "LIVE_WINDOW"
+        ? 5 * 60_000
+        : 30 * 60_000
+      : evaluation.mode === "LIVE_WINDOW"
+        ? 60_000
+        : 5 * 60_000;
+
     // 1. Scoreboard + Live BoxScores
-    if (force || now - state.lastScoreboardAt >= evaluation.scoreboardIntervalMs) {
+    if (force || now - state.lastScoreboardAt >= effectiveScoreboardInterval) {
       state.lastScoreboardAt = now;
       ranWorkers.push("scoreboard");
       const sb = await ingestScoreboard(repo);
@@ -233,11 +261,11 @@ export async function runSchedulerTick(options?: {
       }
     }
 
-    // 2. Standings (every 30m or on cooldown/force)
+    // 2. Standings (every 30m/60m or on cooldown/force)
     if (
       force ||
       evaluation.mode === "COOLDOWN_FINAL" ||
-      now - state.lastStandingsAt >= 30 * 60_000
+      now - state.lastStandingsAt >= effectiveStandingsInterval
     ) {
       state.lastStandingsAt = now;
       ranWorkers.push("standings");
@@ -245,14 +273,14 @@ export async function runSchedulerTick(options?: {
     }
 
     // 3. Injuries PDF
-    if (force || now - state.lastInjuriesAt >= evaluation.injuriesIntervalMs) {
+    if (force || now - state.lastInjuriesAt >= effectiveInjuriesInterval) {
       state.lastInjuriesAt = now;
       ranWorkers.push("injuries_pdf");
       await ingestInjuries(repo).catch(() => null);
     }
 
     // 4. Insider Wire
-    if (force || now - state.lastWireAt >= evaluation.wireIntervalMs) {
+    if (force || now - state.lastWireAt >= effectiveWireInterval) {
       state.lastWireAt = now;
       ranWorkers.push("insider_wire");
       const wireRes = await ingestInsiderWire(repo).catch(() => null);
@@ -267,8 +295,7 @@ export async function runSchedulerTick(options?: {
       }
     }
 
-    // 5. Fantasy Weekly Round Sync (every 5m or when live window / force)
-    const fantasyInterval = evaluation.mode === "LIVE_WINDOW" ? 60_000 : 5 * 60_000;
+    // 5. Fantasy Weekly Round Sync
     if (force || now - state.lastFantasyAt >= fantasyInterval) {
       state.lastFantasyAt = now;
       ranWorkers.push("fantasy_round");
@@ -276,7 +303,9 @@ export async function runSchedulerTick(options?: {
     }
 
     // 5b. Season Averages: strictly updated once after a game becomes FINAL (never live mid-game)
-    const updatedGames = await repo.getGames(30);
+    const updatedGames = ranWorkers.includes("scoreboard")
+      ? await repo.getGames(30)
+      : existingGames;
     const avgRes = await syncPostGameSeasonAverages(repo, {
       games: updatedGames,
       force: Boolean(options?.force || options?.forceAverages),
@@ -314,11 +343,13 @@ export async function runSchedulerTick(options?: {
       });
     }
 
-    hub.broadcast({
-      type: "health_update",
-      workers: await repo.getAllPipelineHealth(),
-      scheduler: getSchedulerStatus(),
-    });
+    if (!onCloudflare || hub.subscriberCount > 0) {
+      hub.broadcast({
+        type: "health_update",
+        workers: await repo.getAllPipelineHealth(),
+        scheduler: getSchedulerStatus(),
+      });
+    }
 
     return { evaluation: state.lastEvaluation, ranWorkers };
   } finally {

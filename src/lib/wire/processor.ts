@@ -4,7 +4,7 @@ import { getEnvVar } from "@/lib/cloudflare/env";
 import { NBA_TEAMS, normalizeTeamCode } from "@/lib/data/nba-teams";
 import { getRepo } from "@/lib/db";
 import type { CourtWireRepository } from "@/lib/db/repository";
-import type { WireCategory, WireItem } from "@/lib/types";
+import type { Player, WireCategory, WireItem } from "@/lib/types";
 
 export interface ProcessWireResult {
   item: WireItem;
@@ -413,12 +413,14 @@ export async function processRawWireItem(
     forceRuleBased?: boolean;
     repo?: CourtWireRepository;
     relatedTeams?: string[];
+    prefetchedPlayers?: Player[];
   },
 ): Promise<ProcessWireResult> {
   const repo = options?.repo ?? getRepo();
   const eventDate = options?.eventDate ?? new Date().toISOString().slice(0, 10);
   const cleanedText = rawText.trim().replace(/\s+/g, " ");
-  const dbPlayers = (await repo.getAllPlayers()).map((p) => p.full_name);
+  const allPlayers = options?.prefetchedPlayers ?? (await repo.getAllPlayers());
+  const dbPlayers = allPlayers.map((p) => p.full_name);
 
   const teams = Array.from(
     new Set([...(options?.relatedTeams ?? []), ...extractTeams(cleanedText)]),
@@ -462,9 +464,24 @@ export async function processRawWireItem(
     };
   }
 
+  // Avoid re-inserting wire items whose semantic hash already exists beyond the 12h corroboration window
+  const olderExisting = await repo.findWireItemByHashWithinHours(semanticHash, 24 * 365);
+  if (olderExisting) {
+    return {
+      item: olderExisting,
+      deduplicated: true,
+      incremented: false,
+      eventSignature: classified.event_signature,
+      usedGemini,
+    };
+  }
+
   let relatedPlayerIds: string[] = [];
   if (playerName) {
-    const matched = await repo.findPlayerByName(playerName);
+    const normalizedTarget = playerName.trim().toLowerCase();
+    const matched = options?.prefetchedPlayers
+      ? allPlayers.find((p) => p.full_name.trim().toLowerCase() === normalizedTarget) ?? null
+      : await repo.findPlayerByName(playerName);
     if (matched) relatedPlayerIds = [matched.id];
   }
 

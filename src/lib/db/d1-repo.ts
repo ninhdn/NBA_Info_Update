@@ -696,9 +696,12 @@ export class D1Repository implements CourtWireRepository {
   async getGames(limit = 30): Promise<GameWithTeams[]> {
     const teams = await this.getTeams();
     const teamMap = new Map(teams.map((t) => [t.id, t]));
-    const { results } = await this.db
+    const recentCutoff = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 10);
+
+    let { results } = await this.db
       .prepare(
         `SELECT * FROM games
+         WHERE game_date >= ?
          ORDER BY
            CASE status
              WHEN 'LIVE' THEN 0
@@ -711,8 +714,28 @@ export class D1Repository implements CourtWireRepository {
            start_time_utc ASC
          LIMIT ?`,
       )
-      .bind(limit)
+      .bind(recentCutoff, limit)
       .all<Record<string, unknown>>();
+
+    if (!results || results.length === 0) {
+      ({ results } = await this.db
+        .prepare(
+          `SELECT * FROM games
+           ORDER BY
+             CASE status
+               WHEN 'LIVE' THEN 0
+               WHEN 'HALFTIME' THEN 1
+               WHEN 'SCHEDULED' THEN 2
+               WHEN 'FINAL' THEN 3
+               ELSE 4
+             END ASC,
+             game_date DESC,
+             start_time_utc ASC
+           LIMIT ?`,
+        )
+        .bind(limit)
+        .all<Record<string, unknown>>());
+    }
 
     return (results ?? [])
       .map((r) => {

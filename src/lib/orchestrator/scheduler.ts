@@ -239,7 +239,9 @@ export async function runSchedulerTick(options?: {
         try {
           const box = await ingestGameBoxScore(g, repo);
           ranWorkers.push(`boxscore:${g.game_id}`);
-          await syncBoxScoresToCurrentFantasyRound(g, box.boxScores, repo).catch(() => null);
+          if (!onCloudflare) {
+            await syncBoxScoresToCurrentFantasyRound(g, box.boxScores, repo).catch(() => null);
+          }
           const fullGame = gamesWithTeams.find((gt) => gt.game_id === g.game_id);
           if (fullGame) {
             hub.broadcast({

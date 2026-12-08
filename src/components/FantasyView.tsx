@@ -422,9 +422,13 @@ export function FantasyView({
     }
   }, []);
 
-  const stream = useLiveStream(liveEnabled, {
-    onBoxScoreUpdate: handleBoxScoreUpdate,
-  });
+  const stream = useLiveStream(
+    liveEnabled,
+    {
+      onBoxScoreUpdate: handleBoxScoreUpdate,
+    },
+    { scope: "fantasy" },
+  );
 
   const handleToggleReplay = async () => {
     setReplayBusy(true);

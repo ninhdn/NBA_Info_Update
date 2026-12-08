@@ -136,10 +136,14 @@ export function CourtWireShell({
     }
   }, []);
 
-  const stream = useLiveStream(liveEnabled, {
-    onGameUpdate: handleGameUpdate,
-    onBoxScoreUpdate: handleBoxScoreUpdate,
-  });
+  const stream = useLiveStream(
+    liveEnabled,
+    {
+      onGameUpdate: handleGameUpdate,
+      onBoxScoreUpdate: handleBoxScoreUpdate,
+    },
+    { gameId: activeGame?.game_id ?? null },
+  );
 
   const handleSelectGame = async (gameId: string) => {
     try {

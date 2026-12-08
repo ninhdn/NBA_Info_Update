@@ -34,7 +34,7 @@ import type {
   SeasonAverages,
 } from "@/lib/types";
 
-interface NbaCdnBoxScoreResponse {
+export interface NbaCdnBoxScoreResponse {
   game?: {
     gameId: string;
     gameStatus?: number;
@@ -62,7 +62,7 @@ interface NbaCdnTeamBox {
   }>;
 }
 
-interface NbaCdnPbpResponse {
+export interface NbaCdnPbpResponse {
   game?: {
     actions?: Array<{
       actionNumber?: number;
@@ -76,7 +76,7 @@ interface NbaCdnPbpResponse {
   };
 }
 
-interface EspnSummaryResponse {
+export interface EspnSummaryResponse {
   header?: {
     id?: string;
     competitions?: Array<{
@@ -156,7 +156,7 @@ export async function getCachedPlaysForGameAsync(gameId: string): Promise<PlayEv
   return [];
 }
 
-function summarizeTimeline(plays: PlayEvent[], finalAway: number, finalHome: number): {
+export function summarizeTimeline(plays: PlayEvent[], finalAway: number, finalHome: number): {
   sparkline: LeadSparklinePoint[];
   leadChanges: number;
   maxLead: number;
@@ -218,7 +218,7 @@ function summarizeTimeline(plays: PlayEvent[], finalAway: number, finalHome: num
   };
 }
 
-interface ParsedBoxPayload {
+export interface ParsedBoxPayload {
   status?: GameStatus;
   period?: number;
   gameClock?: string;
@@ -255,9 +255,209 @@ interface ParsedBoxPayload {
   }>;
 }
 
+export function parseNbaBoxScorePayload(
+  boxRes: NbaCdnBoxScoreResponse,
+  pbpRes: NbaCdnPbpResponse,
+  game: Pick<Game, "status" | "period" | "away_score" | "home_score">,
+): ParsedBoxPayload {
+  const g = boxRes.game;
+  if (!g) throw new Error("Missing game object in NBA CDN boxscore");
+
+  const athletes: ParsedBoxPayload["athletes"] = [];
+  for (const teamSide of [g.awayTeam, g.homeTeam]) {
+    const teamId = normalizeTeamCode(teamSide?.teamTricode);
+    if (!teamId || !teamSide?.players) continue;
+    for (const p of teamSide.players) {
+      const s = p.statistics ?? {};
+      const dnp = p.notPlayingReason ? String(p.notPlayingReason) : null;
+      const pts = parseIntSafe(s.points, 0);
+      const fga = parseIntSafe(s.fieldGoalsAttempted, 0);
+      const fta = parseIntSafe(s.freeThrowsAttempted, 0);
+      athletes.push({
+        nbaPlayerId: p.personId,
+        teamId,
+        fullName: p.name || "Unknown Player",
+        jersey: p.jerseyNum ?? null,
+        position: p.position ?? null,
+        isStarter: p.starter === "1",
+        onCourt: p.oncourt === "1",
+        dnpReason: dnp,
+        minutes: dnp ? "00:00" : formatMinutes(s.minutesCalculated ?? s.minutes),
+        pts,
+        reb: parseIntSafe(s.reboundsTotal, 0),
+        ast: parseIntSafe(s.assists, 0),
+        stl: parseIntSafe(s.steals, 0),
+        blk: parseIntSafe(s.blocks, 0),
+        tov: parseIntSafe(s.turnovers, 0),
+        pf: parseIntSafe(s.foulsPersonal, 0),
+        fgm: parseIntSafe(s.fieldGoalsMade, 0),
+        fga,
+        fg3m: parseIntSafe(s.threePointersMade, 0),
+        fg3a: parseIntSafe(s.threePointersAttempted, 0),
+        ftm: parseIntSafe(s.freeThrowsMade, 0),
+        fta,
+        plusMinus: parseIntSafe(s.plusMinusPoints, 0),
+        tsPct: dnp ? 0 : computeTrueShootingPct(pts, fga, fta),
+      });
+    }
+  }
+
+  const plays: PlayEvent[] = (pbpRes.game?.actions ?? []).map((a) => ({
+    id: String(a.actionNumber ?? ""),
+    period: parseIntSafe(a.period, 1),
+    clock: normalizeNbaClock(a.clock),
+    text: a.description ?? "",
+    awayScore: parseIntSafe(a.scoreAway, 0),
+    homeScore: parseIntSafe(a.scoreHome, 0),
+    teamId: normalizeTeamCode(a.teamTricode),
+  }));
+
+  const statusText = (g.gameStatusText ?? "").toUpperCase();
+  const status: GameStatus =
+    g.gameStatus === 3
+      ? "FINAL"
+      : g.gameStatus === 2
+        ? statusText.includes("HALF")
+          ? "HALFTIME"
+          : "LIVE"
+        : game.status;
+
+  return {
+    status,
+    period: parseIntSafe(g.period, game.period),
+    gameClock: status === "FINAL" ? "0:00" : normalizeNbaClock(g.gameClock),
+    awayScore: parseIntSafe(g.awayTeam?.score, game.away_score),
+    homeScore: parseIntSafe(g.homeTeam?.score, game.home_score),
+    linescore: {
+      away: (g.awayTeam?.periods ?? []).map((pr) => parseIntSafe(pr.score, 0)),
+      home: (g.homeTeam?.periods ?? []).map((pr) => parseIntSafe(pr.score, 0)),
+    },
+    plays,
+    athletes,
+  };
+}
+
+export function parseEspnSummaryPayload(
+  summ: EspnSummaryResponse,
+  game: Pick<Game, "status" | "period" | "game_clock" | "away_score" | "home_score" | "linescore">,
+): ParsedBoxPayload {
+  const comp = summ.header?.competitions?.[0];
+  const awayComp = comp?.competitors?.find((c) => c.homeAway === "away");
+  const homeComp = comp?.competitors?.find((c) => c.homeAway === "home");
+  const typeName = (comp?.status?.type?.name ?? "").toUpperCase();
+  const shortDetail = (comp?.status?.type?.shortDetail ?? "").toUpperCase();
+  const state = comp?.status?.type?.state;
+  const status: GameStatus =
+    typeName.includes("HALFTIME") || shortDetail.includes("HALFTIME")
+      ? "HALFTIME"
+      : state === "in"
+        ? "LIVE"
+        : state === "post"
+          ? "FINAL"
+          : game.status;
+
+  const athletes: ParsedBoxPayload["athletes"] = [];
+  for (const teamGroup of summ.boxscore?.players ?? []) {
+    const teamId =
+      normalizeTeamCode(teamGroup.team?.abbreviation) ??
+      normalizeTeamCode(teamGroup.team?.displayName);
+    if (!teamId) continue;
+
+    const statBlock = teamGroup.statistics?.[0];
+    if (!statBlock) continue;
+    const labels = (statBlock.labels ?? []).map((l) => l.toUpperCase());
+
+    for (const entry of statBlock.athletes ?? []) {
+      const displayName = entry.athlete?.displayName?.trim();
+      if (!displayName) continue;
+      const espnPlayerId = entry.athlete?.id ? parseIntSafe(entry.athlete.id, 0) || null : null;
+      const statsArr = entry.stats ?? [];
+
+      // CRITICAL: ESPN puts reason="COACH'S DECISION" on active players too!
+      // Only mark DNP when entry.didNotPlay === true OR statsArr is empty.
+      const isDnp = Boolean(entry.didNotPlay) || statsArr.length === 0;
+      const dnpReason = isDnp ? (entry.reason || "DNP") : null;
+
+      const statMap = new Map<string, string>();
+      labels.forEach((lbl, idx) => {
+        if (statsArr[idx] !== undefined) {
+          statMap.set(lbl, statsArr[idx]);
+        }
+      });
+
+      const fg = parseMadeAttempted(statMap.get("FG"));
+      const tp = parseMadeAttempted(statMap.get("3PT"));
+      const ft = parseMadeAttempted(statMap.get("FT"));
+      const pts = isDnp ? 0 : parseIntSafe(statMap.get("PTS"), 0);
+
+      athletes.push({
+        espnPlayerId,
+        teamId,
+        fullName: displayName,
+        jersey: entry.athlete?.jersey ?? null,
+        position: entry.athlete?.position?.abbreviation ?? null,
+        isStarter: Boolean(entry.starter),
+        onCourt: !isDnp && status === "LIVE" && Boolean(entry.active ?? entry.starter),
+        dnpReason,
+        minutes: isDnp ? "00:00" : formatMinutes(statMap.get("MIN")),
+        pts,
+        reb: isDnp ? 0 : parseIntSafe(statMap.get("REB"), 0),
+        ast: isDnp ? 0 : parseIntSafe(statMap.get("AST"), 0),
+        stl: isDnp ? 0 : parseIntSafe(statMap.get("STL"), 0),
+        blk: isDnp ? 0 : parseIntSafe(statMap.get("BLK"), 0),
+        tov: isDnp ? 0 : parseIntSafe(statMap.get("TO"), 0),
+        pf: isDnp ? 0 : parseIntSafe(statMap.get("PF"), 0),
+        fgm: fg.made,
+        fga: fg.attempted,
+        fg3m: tp.made,
+        fg3a: tp.attempted,
+        ftm: ft.made,
+        fta: ft.attempted,
+        plusMinus: isDnp ? 0 : parseIntSafe(statMap.get("+/-"), 0),
+        tsPct: isDnp ? 0 : computeTrueShootingPct(pts, fg.attempted, ft.attempted),
+      });
+    }
+  }
+
+  const plays: PlayEvent[] = (summ.plays ?? []).map((p) => ({
+    id: p.id,
+    period: parseIntSafe(p.period?.number, 1),
+    clock: normalizeNbaClock(p.clock?.displayValue ?? "0:00"),
+    text: p.text ?? "",
+    awayScore: parseIntSafe(p.awayScore, 0),
+    homeScore: parseIntSafe(p.homeScore, 0),
+    scoringPlay: Boolean(p.scoringPlay),
+    teamId: normalizeTeamCode(p.team?.abbreviation) ?? null,
+  }));
+
+  return {
+    status,
+    period: parseIntSafe(comp?.status?.period, game.period),
+    gameClock:
+      status === "FINAL"
+        ? "0:00"
+        : normalizeNbaClock(comp?.status?.displayClock ?? game.game_clock),
+    awayScore: parseIntSafe(awayComp?.score, game.away_score),
+    homeScore: parseIntSafe(homeComp?.score, game.home_score),
+    linescore:
+      awayComp?.linescores?.length && homeComp?.linescores?.length
+        ? {
+            away: awayComp.linescores.map((l) => parseIntSafe(l.displayValue ?? l.value, 0)),
+            home: homeComp.linescores.map((l) => parseIntSafe(l.displayValue ?? l.value, 0)),
+          }
+        : game.linescore,
+    plays,
+    athletes,
+  };
+}
+
 export async function ingestGameBoxScore(
   game: Game,
   repo: CourtWireRepository = getRepo(),
+  options?: {
+    prefetchedPlayers?: Player[];
+    skipReturnFetch?: boolean;
+  },
 ): Promise<{
   boxScores: BoxScoreRow[];
   plays: PlayEvent[];
@@ -266,7 +466,7 @@ export async function ingestGameBoxScore(
 }> {
   if (game.status === "SCHEDULED" || game.status === "POSTPONED") {
     return {
-      boxScores: await repo.getBoxScoresForGame(game.game_id),
+      boxScores: options?.skipReturnFetch ? [] : await repo.getBoxScoresForGame(game.game_id),
       plays: getCachedPlaysForGame(game.game_id),
       provider: "PRIMARY",
       latencyMs: 0,
@@ -291,191 +491,19 @@ export async function ingestGameBoxScore(
           `https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_${nbaIdCandidate}.json`,
         ).catch(() => ({ game: { actions: [] } }) as NbaCdnPbpResponse),
       ]);
-
-      const g = boxRes.game;
-      if (!g) throw new Error("Missing game object in NBA CDN boxscore");
-
-      const athletes: ParsedBoxPayload["athletes"] = [];
-      for (const teamSide of [g.awayTeam, g.homeTeam]) {
-        const teamId = normalizeTeamCode(teamSide?.teamTricode);
-        if (!teamId || !teamSide?.players) continue;
-        for (const p of teamSide.players) {
-          const s = p.statistics ?? {};
-          const dnp = p.notPlayingReason ? String(p.notPlayingReason) : null;
-          const pts = parseIntSafe(s.points, 0);
-          const fga = parseIntSafe(s.fieldGoalsAttempted, 0);
-          const fta = parseIntSafe(s.freeThrowsAttempted, 0);
-          athletes.push({
-            nbaPlayerId: p.personId,
-            teamId,
-            fullName: p.name || "Unknown Player",
-            jersey: p.jerseyNum ?? null,
-            position: p.position ?? null,
-            isStarter: p.starter === "1",
-            onCourt: p.oncourt === "1",
-            dnpReason: dnp,
-            minutes: dnp ? "00:00" : formatMinutes(s.minutesCalculated ?? s.minutes),
-            pts,
-            reb: parseIntSafe(s.reboundsTotal, 0),
-            ast: parseIntSafe(s.assists, 0),
-            stl: parseIntSafe(s.steals, 0),
-            blk: parseIntSafe(s.blocks, 0),
-            tov: parseIntSafe(s.turnovers, 0),
-            pf: parseIntSafe(s.foulsPersonal, 0),
-            fgm: parseIntSafe(s.fieldGoalsMade, 0),
-            fga,
-            fg3m: parseIntSafe(s.threePointersMade, 0),
-            fg3a: parseIntSafe(s.threePointersAttempted, 0),
-            ftm: parseIntSafe(s.freeThrowsMade, 0),
-            fta,
-            plusMinus: parseIntSafe(s.plusMinusPoints, 0),
-            tsPct: dnp ? 0 : computeTrueShootingPct(pts, fga, fta),
-          });
-        }
-      }
-
-      const plays: PlayEvent[] = (pbpRes.game?.actions ?? []).map((a) => ({
-        id: String(a.actionNumber ?? ""),
-        period: parseIntSafe(a.period, 1),
-        clock: normalizeNbaClock(a.clock),
-        text: a.description ?? "",
-        awayScore: parseIntSafe(a.scoreAway, 0),
-        homeScore: parseIntSafe(a.scoreHome, 0),
-        teamId: normalizeTeamCode(a.teamTricode),
-      }));
-
-      return {
-        status: g.gameStatus === 3 ? "FINAL" : g.gameStatus === 2 ? "LIVE" : game.status,
-        period: parseIntSafe(g.period, game.period),
-        gameClock: normalizeNbaClock(g.gameClock),
-        awayScore: parseIntSafe(g.awayTeam?.score, game.away_score),
-        homeScore: parseIntSafe(g.homeTeam?.score, game.home_score),
-        linescore: {
-          away: (g.awayTeam?.periods ?? []).map((pr) => parseIntSafe(pr.score, 0)),
-          home: (g.homeTeam?.periods ?? []).map((pr) => parseIntSafe(pr.score, 0)),
-        },
-        plays,
-        athletes,
-      };
+      return parseNbaBoxScorePayload(boxRes, pbpRes, game);
     },
     fallback: async () => {
       const summ = await fetchJsonWithHeaders<EspnSummaryResponse>(
         `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${espnId}`,
       );
-
-      const comp = summ.header?.competitions?.[0];
-      const awayComp = comp?.competitors?.find((c) => c.homeAway === "away");
-      const homeComp = comp?.competitors?.find((c) => c.homeAway === "home");
-      const typeName = (comp?.status?.type?.name ?? "").toUpperCase();
-      const state = comp?.status?.type?.state;
-      const status: GameStatus =
-        typeName.includes("HALFTIME")
-          ? "HALFTIME"
-          : state === "in"
-            ? "LIVE"
-            : state === "post"
-              ? "FINAL"
-              : game.status;
-
-      const athletes: ParsedBoxPayload["athletes"] = [];
-      for (const teamGroup of summ.boxscore?.players ?? []) {
-        const teamId =
-          normalizeTeamCode(teamGroup.team?.abbreviation) ??
-          normalizeTeamCode(teamGroup.team?.displayName);
-        if (!teamId) continue;
-
-        const statBlock = teamGroup.statistics?.[0];
-        if (!statBlock) continue;
-        const labels = (statBlock.labels ?? []).map((l) => l.toUpperCase());
-
-        for (const entry of statBlock.athletes ?? []) {
-          const displayName = entry.athlete?.displayName?.trim();
-          if (!displayName) continue;
-          const espnPlayerId = entry.athlete?.id ? parseIntSafe(entry.athlete.id, 0) || null : null;
-          const statsArr = entry.stats ?? [];
-
-          // CRITICAL: ESPN puts reason="COACH'S DECISION" on active players too!
-          // Only mark DNP when entry.didNotPlay === true OR statsArr is empty.
-          const isDnp = Boolean(entry.didNotPlay) || statsArr.length === 0;
-          const dnpReason = isDnp ? (entry.reason || "DNP") : null;
-
-          const statMap = new Map<string, string>();
-          labels.forEach((lbl, idx) => {
-            if (statsArr[idx] !== undefined) {
-              statMap.set(lbl, statsArr[idx]);
-            }
-          });
-
-          const fg = parseMadeAttempted(statMap.get("FG"));
-          const tp = parseMadeAttempted(statMap.get("3PT"));
-          const ft = parseMadeAttempted(statMap.get("FT"));
-          const pts = isDnp ? 0 : parseIntSafe(statMap.get("PTS"), 0);
-
-          athletes.push({
-            espnPlayerId,
-            teamId,
-            fullName: displayName,
-            jersey: entry.athlete?.jersey ?? null,
-            position: entry.athlete?.position?.abbreviation ?? null,
-            isStarter: Boolean(entry.starter),
-            onCourt: !isDnp && status === "LIVE" && Boolean(entry.active ?? entry.starter),
-            dnpReason,
-            minutes: isDnp ? "00:00" : formatMinutes(statMap.get("MIN")),
-            pts,
-            reb: isDnp ? 0 : parseIntSafe(statMap.get("REB"), 0),
-            ast: isDnp ? 0 : parseIntSafe(statMap.get("AST"), 0),
-            stl: isDnp ? 0 : parseIntSafe(statMap.get("STL"), 0),
-            blk: isDnp ? 0 : parseIntSafe(statMap.get("BLK"), 0),
-            tov: isDnp ? 0 : parseIntSafe(statMap.get("TO"), 0),
-            pf: isDnp ? 0 : parseIntSafe(statMap.get("PF"), 0),
-            fgm: fg.made,
-            fga: fg.attempted,
-            fg3m: tp.made,
-            fg3a: tp.attempted,
-            ftm: ft.made,
-            fta: ft.attempted,
-            plusMinus: isDnp ? 0 : parseIntSafe(statMap.get("+/-"), 0),
-            tsPct: isDnp ? 0 : computeTrueShootingPct(pts, fg.attempted, ft.attempted),
-          });
-        }
-      }
-
-      const plays: PlayEvent[] = (summ.plays ?? []).map((p) => ({
-        id: p.id,
-        period: parseIntSafe(p.period?.number, 1),
-        clock: normalizeNbaClock(p.clock?.displayValue ?? "0:00"),
-        text: p.text ?? "",
-        awayScore: parseIntSafe(p.awayScore, 0),
-        homeScore: parseIntSafe(p.homeScore, 0),
-        scoringPlay: Boolean(p.scoringPlay),
-        teamId: normalizeTeamCode(p.team?.abbreviation) ?? null,
-      }));
-
-      return {
-        status,
-        period: parseIntSafe(comp?.status?.period, game.period),
-        gameClock:
-          status === "FINAL"
-            ? "0:00"
-            : normalizeNbaClock(comp?.status?.displayClock ?? game.game_clock),
-        awayScore: parseIntSafe(awayComp?.score, game.away_score),
-        homeScore: parseIntSafe(homeComp?.score, game.home_score),
-        linescore:
-          awayComp?.linescores?.length && homeComp?.linescores?.length
-            ? {
-                away: awayComp.linescores.map((l) => parseIntSafe(l.displayValue ?? l.value, 0)),
-                home: homeComp.linescores.map((l) => parseIntSafe(l.displayValue ?? l.value, 0)),
-              }
-            : game.linescore,
-        plays,
-        athletes,
-      };
+      return parseEspnSummaryPayload(summ, game);
     },
     validate: (p) => p != null && Array.isArray(p.athletes),
   });
 
   const payload = result.data;
-  const allPlayers = await repo.getAllPlayers();
+  const allPlayers = options?.prefetchedPlayers ?? (await repo.getAllPlayers());
   const byNbaId = new Map<number, Player>();
   const byEspnId = new Map<number, Player>();
   const byTeamAndName = new Map<string, Player>();
@@ -583,8 +611,14 @@ export async function ingestGameBoxScore(
   });
 
   if (payload.plays.length > 0) {
+    const prevPlays = getPlaysCache().get(game.game_id);
+    const playsChanged =
+      !prevPlays ||
+      prevPlays.length !== payload.plays.length ||
+      prevPlays[prevPlays.length - 1]?.id !== payload.plays[payload.plays.length - 1]?.id ||
+      prevPlays[prevPlays.length - 1]?.text !== payload.plays[payload.plays.length - 1]?.text;
     getPlaysCache().set(game.game_id, payload.plays);
-    if (isCloudflareRuntime()) {
+    if (isCloudflareRuntime() && playsChanged) {
       await writeEdgeState(`plays:${game.game_id}`, payload.plays.slice(-60), 6 * 3600).catch(
         () => null,
       );
@@ -592,7 +626,7 @@ export async function ingestGameBoxScore(
   }
 
   return {
-    boxScores: await repo.getBoxScoresForGame(game.game_id),
+    boxScores: options?.skipReturnFetch ? [] : await repo.getBoxScoresForGame(game.game_id),
     plays: payload.plays,
     provider: result.provider,
     latencyMs: result.latencyMs,

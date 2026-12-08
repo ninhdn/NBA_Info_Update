@@ -17,7 +17,13 @@ export interface LiveStreamCallbacks {
   onWireItem?: (item: WireItem, source: "live" | "replay") => void;
 }
 
-export function useLiveStream(enabled: boolean, callbacks: LiveStreamCallbacks) {
+export function useLiveStream(
+  enabled: boolean,
+  callbacks: LiveStreamCallbacks,
+  options?: { gameId?: string | null; scope?: "matchup" | "wire" | "fantasy" },
+) {
+  const gameId = options?.gameId ?? null;
+  const scope = options?.scope ?? "matchup";
   const [connected, setConnected] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number>(42);
   const [schedulerMode, setSchedulerMode] = useState<ScheduleMode>("IDLE_WINDOW");
@@ -35,19 +41,45 @@ export function useLiveStream(enabled: boolean, callbacks: LiveStreamCallbacks) 
       return;
     }
 
-    const es = new EventSource("/api/stream/live");
+    const params = new URLSearchParams();
+    if (gameId) params.set("gameId", gameId);
+    if (scope && scope !== "matchup") params.set("scope", scope);
+    const qs = params.toString();
+    const streamUrl = qs ? `/api/stream/live?${qs}` : "/api/stream/live";
+    const es = new EventSource(streamUrl);
+    let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearDisconnectTimer = () => {
+      if (disconnectTimer) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+    };
 
     es.onopen = () => {
+      clearDisconnectTimer();
       setConnected(true);
     };
 
     es.onerror = () => {
-      setConnected(false);
+      if (es.readyState === EventSource.CLOSED) {
+        clearDisconnectTimer();
+        setConnected(false);
+        return;
+      }
+      // Graceful reconnect tolerance across intentional Cloudflare Worker SSE stream cycles
+      if (!disconnectTimer) {
+        disconnectTimer = setTimeout(() => {
+          disconnectTimer = null;
+          setConnected(false);
+        }, 4_000);
+      }
     };
 
     const handleHeartbeat = (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data) as Extract<LiveStreamEvent, { type: "heartbeat" }>;
+        clearDisconnectTimer();
         setConnected(true);
         setLatencyMs(data.latencyMs);
         setSchedulerMode(data.schedulerMode);
@@ -96,6 +128,7 @@ export function useLiveStream(enabled: boolean, callbacks: LiveStreamCallbacks) 
     es.addEventListener("wire_item", handleWireItem);
 
     return () => {
+      clearDisconnectTimer();
       es.removeEventListener("heartbeat", handleHeartbeat);
       es.removeEventListener("game_update", handleGameUpdate);
       es.removeEventListener("boxscore_update", handleBoxScoreUpdate);
@@ -103,7 +136,7 @@ export function useLiveStream(enabled: boolean, callbacks: LiveStreamCallbacks) 
       es.close();
       setConnected(false);
     };
-  }, [enabled]);
+  }, [enabled, gameId, scope]);
 
   return {
     connected: enabled ? connected : false,

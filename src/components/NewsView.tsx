@@ -140,9 +140,13 @@ export function NewsView({
     }));
   }, []);
 
-  const stream = useLiveStream(liveEnabled, {
-    onWireItem: handleWireItem,
-  });
+  const stream = useLiveStream(
+    liveEnabled,
+    {
+      onWireItem: handleWireItem,
+    },
+    { scope: "wire" },
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);

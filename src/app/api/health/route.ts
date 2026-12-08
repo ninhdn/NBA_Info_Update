@@ -3,7 +3,7 @@ import { ensureBootstrapped } from "@/lib/bootstrap";
 import { isCloudflareRuntime } from "@/lib/cloudflare/env";
 import { getRepo } from "@/lib/db";
 import { getTelemetryPolicySnapshot } from "@/lib/ingest/player-telemetry";
-import { getSchedulerStatus } from "@/lib/orchestrator/scheduler";
+import { getSchedulerStatusAsync } from "@/lib/orchestrator/scheduler";
 import { getRealtimeHub } from "@/lib/realtime/hub";
 import { getReplayState } from "@/lib/realtime/replay";
 import { getLastWatchdogReportAsync } from "@/lib/watchdog";
@@ -25,11 +25,12 @@ const CORE_WORKERS = [
 export async function GET() {
   await ensureBootstrapped();
   const repo = getRepo();
-  const [workers, stats, watchdogReport, telemetryPolicy] = await Promise.all([
+  const [workers, stats, watchdogReport, telemetryPolicy, scheduler] = await Promise.all([
     repo.getAllPipelineHealth(),
     repo.getDbStats(),
     getLastWatchdogReportAsync(),
     getTelemetryPolicySnapshot(repo),
+    getSchedulerStatusAsync(),
   ]);
 
   const workerMap = new Map(workers.map((w) => [w.worker_name, w]));
@@ -59,7 +60,7 @@ export async function GET() {
     timestamp: new Date().toISOString(),
     runtime: isCloudflareRuntime() ? "cloudflare-workers" : "nodejs",
     dbAdapter: repo.adapterName,
-    scheduler: getSchedulerStatus(),
+    scheduler,
     replay: getReplayState(),
     sseSubscribers: getRealtimeHub().subscriberCount,
     avgLatencyMs,

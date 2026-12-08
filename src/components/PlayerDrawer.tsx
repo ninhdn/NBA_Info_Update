@@ -32,7 +32,8 @@ interface PlayerApiPayload {
 export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
   const [loaded, setLoaded] = useState<{
     playerId: string;
-    payload: PlayerApiPayload;
+    payload: PlayerApiPayload | null;
+    failed: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -52,11 +53,15 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
     fetch(`/api/players/${encodeURIComponent(playerId)}`)
       .then((res) => (res.ok ? (res.json() as Promise<PlayerApiPayload>) : null))
       .then((payload: PlayerApiPayload | null) => {
-        if (!cancelled && payload) {
-          setLoaded({ playerId, payload });
+        if (!cancelled) {
+          setLoaded({ playerId, payload, failed: payload === null });
         }
       })
-      .catch(() => null);
+      .catch(() => {
+        if (!cancelled) {
+          setLoaded({ playerId, payload: null, failed: true });
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -64,8 +69,10 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
 
   if (!playerId) return null;
 
-  const data = loaded?.playerId === playerId ? loaded.payload : null;
-  const loading = data === null;
+  const isCurrent = loaded?.playerId === playerId;
+  const data = isCurrent ? loaded.payload : null;
+  const failed = isCurrent ? loaded.failed : false;
+  const loading = !isCurrent;
 
   const p = data?.player;
   const team = data?.team;
@@ -109,7 +116,11 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
               )}
             </div>
             <h2 className="font-display font-bold text-lg text-[#F3F5F8]">
-              {loading && !p ? "Loading player telemetry..." : p?.full_name ?? "Player Profile"}
+              {loading
+                ? "Loading player telemetry..."
+                : failed
+                  ? "Player Profile Syncing"
+                  : p?.full_name ?? "Player Profile"}
             </h2>
           </div>
 
@@ -125,10 +136,19 @@ export function PlayerDrawer({ playerId, onClose }: PlayerDrawerProps) {
         </div>
 
         <div className="p-4 space-y-4">
-          {loading && !p ? (
+          {loading ? (
             <div className="space-y-3">
               <div className="h-20 bg-[#181B20] border border-[#23272F] rounded-sm" />
               <div className="h-28 bg-[#181B20] border border-[#23272F] rounded-sm" />
+            </div>
+          ) : failed || !p ? (
+            <div className="bg-[#181B20] border border-[#23272F] rounded-sm p-4 text-xs text-[#9BA3B0] space-y-1.5">
+              <div className="font-mono-num uppercase text-[11px] text-[#F3F5F8]">
+                ROSTER TELEMETRY SYNCING
+              </div>
+              <p>
+                This player just checked into a live game and their contract/season profile is syncing in the next background cycle. Close and reopen in a moment.
+              </p>
             </div>
           ) : (
             <>

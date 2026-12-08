@@ -43,6 +43,21 @@ function buildHeadersForUrl(targetUrl: string, customHeaders?: Record<string, st
   };
 }
 
+const ESPN_MIRROR_TTL_MS = 10 * 60_000;
+const globalForHttp = globalThis as unknown as {
+  __courtWireEspnPreferWebUntil?: number;
+};
+
+function resolveInitialUrl(url: string): string {
+  if (
+    url.startsWith("https://site.api.espn.com/") &&
+    (globalForHttp.__courtWireEspnPreferWebUntil ?? 0) > Date.now()
+  ) {
+    return url.replace("https://site.api.espn.com/", "https://site.web.api.espn.com/");
+  }
+  return url;
+}
+
 export async function fetchWithHeaders(
   url: string,
   options?: {
@@ -58,17 +73,20 @@ export async function fetchWithHeaders(
       cache: "no-store",
     });
 
-  let response = await doFetch(url);
+  const initialUrl = resolveInitialUrl(url);
+  let response = await doFetch(initialUrl);
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   const isBlockedOrHtml =
     (!response.ok && (response.status === 403 || response.status === 429)) ||
     contentType.includes("text/html");
 
-  if (isBlockedOrHtml && url.startsWith("https://site.api.espn.com/")) {
-    const mirrorUrl = url.replace("https://site.api.espn.com/", "https://site.web.api.espn.com/");
+  if (isBlockedOrHtml && initialUrl.startsWith("https://site.api.espn.com/")) {
+    globalForHttp.__courtWireEspnPreferWebUntil = Date.now() + ESPN_MIRROR_TTL_MS;
+    const mirrorUrl = initialUrl.replace("https://site.api.espn.com/", "https://site.web.api.espn.com/");
     response = await doFetch(mirrorUrl);
-  } else if (isBlockedOrHtml && url.startsWith("https://site.web.api.espn.com/apis/site/v2/")) {
-    const mirrorUrl = url.replace("https://site.web.api.espn.com/", "https://site.api.espn.com/");
+  } else if (isBlockedOrHtml && initialUrl.startsWith("https://site.web.api.espn.com/apis/site/v2/")) {
+    globalForHttp.__courtWireEspnPreferWebUntil = 0;
+    const mirrorUrl = initialUrl.replace("https://site.web.api.espn.com/", "https://site.api.espn.com/");
     response = await doFetch(mirrorUrl);
   }
 
@@ -76,6 +94,85 @@ export async function fetchWithHeaders(
     throw new HttpStatusError(response.status, url);
   }
   return response;
+}
+
+export async function fetchJsonWithEtag<T>(
+  url: string,
+  options?: {
+    etag?: string | null;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  },
+): Promise<{ notModified: true; etag: string | null } | { notModified: false; data: T; etag: string | null }> {
+  const timeoutMs = options?.timeoutMs ?? 4500;
+  const targetUrl = resolveInitialUrl(url);
+  const headers = buildHeadersForUrl(targetUrl, {
+    ...(options?.headers ?? {}),
+    ...(options?.etag ? { "If-None-Match": options.etag } : {}),
+  });
+
+  const response = await fetch(targetUrl, {
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+    cache: "no-store",
+  });
+
+  if (response.status === 304) {
+    return { notModified: true, etag: response.headers.get("etag") ?? options?.etag ?? null };
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const isBlockedOrHtml =
+    (!response.ok && (response.status === 403 || response.status === 429)) ||
+    contentType.includes("text/html");
+
+  if (isBlockedOrHtml && targetUrl.startsWith("https://site.api.espn.com/")) {
+    globalForHttp.__courtWireEspnPreferWebUntil = Date.now() + ESPN_MIRROR_TTL_MS;
+    const mirrorUrl = targetUrl.replace("https://site.api.espn.com/", "https://site.web.api.espn.com/");
+    const retryRes = await fetch(mirrorUrl, {
+      headers: buildHeadersForUrl(mirrorUrl, options?.headers),
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+    if (retryRes.status === 304) {
+      return { notModified: true, etag: retryRes.headers.get("etag") ?? options?.etag ?? null };
+    }
+    if (!retryRes.ok) throw new HttpStatusError(retryRes.status, url);
+    return {
+      notModified: false,
+      data: (await retryRes.json()) as T,
+      etag: retryRes.headers.get("etag"),
+    };
+  }
+
+  if (isBlockedOrHtml && targetUrl.startsWith("https://site.web.api.espn.com/apis/site/v2/")) {
+    globalForHttp.__courtWireEspnPreferWebUntil = 0;
+    const mirrorUrl = targetUrl.replace("https://site.web.api.espn.com/", "https://site.api.espn.com/");
+    const retryRes = await fetch(mirrorUrl, {
+      headers: buildHeadersForUrl(mirrorUrl, options?.headers),
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: "no-store",
+    });
+    if (retryRes.status === 304) {
+      return { notModified: true, etag: retryRes.headers.get("etag") ?? options?.etag ?? null };
+    }
+    if (!retryRes.ok) throw new HttpStatusError(retryRes.status, url);
+    return {
+      notModified: false,
+      data: (await retryRes.json()) as T,
+      etag: retryRes.headers.get("etag"),
+    };
+  }
+
+  if (!response.ok) {
+    throw new HttpStatusError(response.status, url);
+  }
+
+  return {
+    notModified: false,
+    data: (await response.json()) as T,
+    etag: response.headers.get("etag"),
+  };
 }
 
 export async function fetchJsonWithHeaders<T>(

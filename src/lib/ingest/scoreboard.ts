@@ -6,7 +6,7 @@ import { fetchJsonWithHeaders } from "@/lib/ingest/http";
 import { computeIsClutch, normalizeNbaClock, parseIntSafe } from "@/lib/ingest/stats";
 import type { Game, GameStatus } from "@/lib/types";
 
-interface NbaCdnScoreboardResponse {
+export interface NbaCdnScoreboardResponse {
   scoreboard?: {
     gameDate?: string;
     games?: Array<{
@@ -32,7 +32,7 @@ interface NbaCdnScoreboardResponse {
   };
 }
 
-interface EspnScoreboardResponse {
+export interface EspnScoreboardResponse {
   day?: { date?: string };
   events?: Array<{
     id: string;
@@ -64,19 +64,32 @@ interface EspnScoreboardResponse {
   }>;
 }
 
+function nthSundayUtcMs(year: number, monthZeroBased: number, nth: number, utcHour: number): number {
+  const firstDayDow = new Date(Date.UTC(year, monthZeroBased, 1)).getUTCDay();
+  const firstSundayDate = 1 + ((7 - firstDayDow) % 7);
+  const targetDate = firstSundayDate + (nth - 1) * 7;
+  return Date.UTC(year, monthZeroBased, targetDate, utcHour, 0, 0, 0);
+}
+
+/**
+ * Pure-integer America/New_York date string (YYYY-MM-DD).
+ * Avoids Intl.DateTimeFormat ICU timezone initialization (~24ms CPU on cold Workers isolates).
+ */
 function toEasternDateString(isoUtc: string): string {
-  try {
-    const dt = new Date(isoUtc);
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "America/New_York",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(dt);
-    return parts; // YYYY-MM-DD
-  } catch {
+  const ts = Date.parse(isoUtc);
+  if (!Number.isFinite(ts)) {
     return isoUtc.slice(0, 10);
   }
+  const utcYear = new Date(ts).getUTCFullYear();
+  // US Eastern DST: 2nd Sunday of March 02:00 EST (07:00 UTC) -> 1st Sunday of November 02:00 EDT (06:00 UTC)
+  const dstStart = nthSundayUtcMs(utcYear, 2, 2, 7);
+  const dstEnd = nthSundayUtcMs(utcYear, 10, 1, 6);
+  const offsetHours = ts >= dstStart && ts < dstEnd ? -4 : -5;
+  const eastern = new Date(ts + offsetHours * 3600_000);
+  const y = eastern.getUTCFullYear();
+  const m = String(eastern.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(eastern.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 function shiftDateYmd(daysOffset: number): string {
@@ -97,7 +110,7 @@ function mapEspnStatus(state?: string, typeName?: string, detail?: string): Game
   return "SCHEDULED";
 }
 
-function parseEspnEvents(payload: EspnScoreboardResponse): UpsertGameInput[] {
+export function parseEspnEvents(payload: EspnScoreboardResponse): UpsertGameInput[] {
   const out: UpsertGameInput[] = [];
   for (const ev of payload.events ?? []) {
     const comp = ev.competitions?.[0];
@@ -155,7 +168,95 @@ function parseEspnEvents(payload: EspnScoreboardResponse): UpsertGameInput[] {
   return out;
 }
 
-export async function ingestScoreboard(repo: CourtWireRepository = getRepo()): Promise<{
+export function parseNbaScoreboardResponse(payload: NbaCdnScoreboardResponse): UpsertGameInput[] {
+  const rawGames = payload.scoreboard?.games ?? [];
+  const gameDate = payload.scoreboard?.gameDate ?? new Date().toISOString().slice(0, 10);
+  const inputs: UpsertGameInput[] = [];
+
+  for (const g of rawGames) {
+    const awayId = normalizeTeamCode(g.awayTeam?.teamTricode);
+    const homeId = normalizeTeamCode(g.homeTeam?.teamTricode);
+    if (!awayId || !homeId) continue;
+
+    const statusText = (g.gameStatusText ?? "").toUpperCase();
+    const status: GameStatus =
+      g.gameStatus === 3
+        ? "FINAL"
+        : g.gameStatus === 2
+          ? statusText.includes("HALF")
+            ? "HALFTIME"
+            : "LIVE"
+          : "SCHEDULED";
+    const period = parseIntSafe(g.period, 0);
+    const clock =
+      status === "SCHEDULED"
+        ? "12:00"
+        : status === "FINAL"
+          ? "0:00"
+          : normalizeNbaClock(g.gameClock);
+    const awayScore = parseIntSafe(g.awayTeam?.score, 0);
+    const homeScore = parseIntSafe(g.homeTeam?.score, 0);
+
+    inputs.push({
+      game_id: g.gameId,
+      season_stage: "REGULAR",
+      game_date: gameDate,
+      start_time_utc: g.gameTimeUTC ?? new Date().toISOString(),
+      arena_name: g.arena?.arenaName ?? null,
+      status,
+      period,
+      game_clock: clock,
+      shot_clock: 24,
+      is_clutch: computeIsClutch(status, period, clock, awayScore, homeScore),
+      away_team_id: awayId,
+      home_team_id: homeId,
+      away_score: awayScore,
+      home_score: homeScore,
+      linescore: {
+        away: (g.awayTeam?.periods ?? []).map((p) => parseIntSafe(p.score, 0)),
+        home: (g.homeTeam?.periods ?? []).map((p) => parseIntSafe(p.score, 0)),
+      },
+    });
+  }
+  return inputs;
+}
+
+function isGameUnchanged(existing: Game | undefined, incoming: UpsertGameInput): boolean {
+  if (!existing) return false;
+  if (
+    existing.status !== incoming.status ||
+    existing.period !== incoming.period ||
+    existing.game_clock !== incoming.game_clock ||
+    existing.away_score !== incoming.away_score ||
+    existing.home_score !== incoming.home_score ||
+    existing.is_clutch !== incoming.is_clutch ||
+    existing.game_date !== incoming.game_date ||
+    existing.start_time_utc !== incoming.start_time_utc ||
+    existing.away_team_id !== incoming.away_team_id ||
+    existing.home_team_id !== incoming.home_team_id
+  ) {
+    return false;
+  }
+  if (incoming.espn_event_id && existing.espn_event_id !== incoming.espn_event_id) return false;
+  if (incoming.arena_name && existing.arena_name !== incoming.arena_name) return false;
+  const exAway = existing.linescore?.away ?? [];
+  const exHome = existing.linescore?.home ?? [];
+  const inAway = incoming.linescore?.away ?? [];
+  const inHome = incoming.linescore?.home ?? [];
+  if (exAway.length !== inAway.length || exHome.length !== inHome.length) return false;
+  for (let i = 0; i < inAway.length; i++) {
+    if (exAway[i] !== inAway[i]) return false;
+  }
+  for (let i = 0; i < inHome.length; i++) {
+    if (exHome[i] !== inHome[i]) return false;
+  }
+  return true;
+}
+
+export async function ingestScoreboard(
+  repo: CourtWireRepository = getRepo(),
+  options?: { existingGames?: Game[] },
+): Promise<{
   games: Game[];
   provider: "PRIMARY" | "FALLBACK";
   latencyMs: number;
@@ -167,56 +268,7 @@ export async function ingestScoreboard(repo: CourtWireRepository = getRepo()): P
       const payload = await fetchJsonWithHeaders<NbaCdnScoreboardResponse>(
         "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json",
       );
-      const rawGames = payload.scoreboard?.games ?? [];
-      const gameDate = payload.scoreboard?.gameDate ?? new Date().toISOString().slice(0, 10);
-      const inputs: UpsertGameInput[] = [];
-
-      for (const g of rawGames) {
-        const awayId = normalizeTeamCode(g.awayTeam?.teamTricode);
-        const homeId = normalizeTeamCode(g.homeTeam?.teamTricode);
-        if (!awayId || !homeId) continue;
-
-        const statusText = (g.gameStatusText ?? "").toUpperCase();
-        const status: GameStatus =
-          g.gameStatus === 3
-            ? "FINAL"
-            : g.gameStatus === 2
-              ? statusText.includes("HALF")
-                ? "HALFTIME"
-                : "LIVE"
-              : "SCHEDULED";
-        const period = parseIntSafe(g.period, 0);
-        const clock =
-          status === "SCHEDULED"
-            ? "12:00"
-            : status === "FINAL"
-              ? "0:00"
-              : normalizeNbaClock(g.gameClock);
-        const awayScore = parseIntSafe(g.awayTeam?.score, 0);
-        const homeScore = parseIntSafe(g.homeTeam?.score, 0);
-
-        inputs.push({
-          game_id: g.gameId,
-          season_stage: "REGULAR",
-          game_date: gameDate,
-          start_time_utc: g.gameTimeUTC ?? new Date().toISOString(),
-          arena_name: g.arena?.arenaName ?? null,
-          status,
-          period,
-          game_clock: clock,
-          shot_clock: 24,
-          is_clutch: computeIsClutch(status, period, clock, awayScore, homeScore),
-          away_team_id: awayId,
-          home_team_id: homeId,
-          away_score: awayScore,
-          home_score: homeScore,
-          linescore: {
-            away: (g.awayTeam?.periods ?? []).map((p) => parseIntSafe(p.score, 0)),
-            home: (g.homeTeam?.periods ?? []).map((p) => parseIntSafe(p.score, 0)),
-          },
-        });
-      }
-      return inputs;
+      return parseNbaScoreboardResponse(payload);
     },
     fallback: async () => {
       const todayPayload = await fetchJsonWithHeaders<EspnScoreboardResponse>(
@@ -257,9 +309,19 @@ export async function ingestScoreboard(repo: CourtWireRepository = getRepo()): P
     }
   }
 
+  const existingById = new Map<string, Game>();
+  for (const eg of options?.existingGames ?? []) {
+    existingById.set(eg.game_id, eg);
+  }
+
   const saved: Game[] = [];
   for (const g of combined) {
-    saved.push(await repo.upsertGame(g));
+    const existing = existingById.get(g.game_id);
+    if (existing && isGameUnchanged(existing, g)) {
+      saved.push(existing);
+    } else {
+      saved.push(await repo.upsertGame(g));
+    }
   }
 
   return {

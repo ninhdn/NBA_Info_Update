@@ -61,19 +61,39 @@ function stableJsonStringify(value: unknown): string {
 }
 
 const BATCH_CHUNK_SIZE = 50;
+const TEAMS_CACHE_TTL_MS = 5 * 60_000;
+
+interface D1IsolateCache {
+  teamsSeeded: boolean;
+  teams: { data: Team[]; byId: Map<string, Team>; fetchedAt: number } | null;
+}
+
+const globalForD1Cache = globalThis as unknown as {
+  __courtWireD1IsolateCache?: D1IsolateCache;
+};
+
+function getD1IsolateCache(): D1IsolateCache {
+  if (!globalForD1Cache.__courtWireD1IsolateCache) {
+    globalForD1Cache.__courtWireD1IsolateCache = {
+      teamsSeeded: false,
+      teams: null,
+    };
+  }
+  return globalForD1Cache.__courtWireD1IsolateCache;
+}
 
 export class D1Repository implements CourtWireRepository {
   public readonly adapterName = "d1" as const;
   private db: D1Database;
   private seededPromise: Promise<void> | null = null;
-  private seeded = false;
 
   constructor(db: D1Database) {
     this.db = db;
   }
 
   private async ensureSeeded(): Promise<void> {
-    if (this.seeded) return;
+    const cache = getD1IsolateCache();
+    if (cache.teamsSeeded) return;
     if (this.seededPromise) return this.seededPromise;
 
     this.seededPromise = (async () => {
@@ -101,7 +121,7 @@ export class D1Repository implements CourtWireRepository {
         );
         await this.batchChunked(statements);
       }
-      this.seeded = true;
+      cache.teamsSeeded = true;
     })().finally(() => {
       this.seededPromise = null;
     });
@@ -271,18 +291,35 @@ export class D1Repository implements CourtWireRepository {
       ),
     );
     await this.batchChunked(statements);
+    getD1IsolateCache().teams = null;
   }
 
   async getTeams(): Promise<Team[]> {
     await this.ensureSeeded();
+    const cache = getD1IsolateCache();
+    const now = Date.now();
+    if (cache.teams && now - cache.teams.fetchedAt < TEAMS_CACHE_TTL_MS) {
+      return cache.teams.data;
+    }
     const { results } = await this.db
       .prepare("SELECT * FROM teams ORDER BY id ASC")
       .all<Record<string, unknown>>();
-    return (results ?? []).map((r) => this.mapTeam(r));
+    const mapped = (results ?? []).map((r) => this.mapTeam(r));
+    cache.teams = {
+      data: mapped,
+      byId: new Map(mapped.map((t) => [t.id, t])),
+      fetchedAt: now,
+    };
+    return mapped;
   }
 
   async getTeamById(id: string): Promise<Team | null> {
     await this.ensureSeeded();
+    const cache = getD1IsolateCache();
+    const now = Date.now();
+    if (cache.teams && now - cache.teams.fetchedAt < TEAMS_CACHE_TTL_MS) {
+      return cache.teams.byId.get(id) ?? null;
+    }
     const row = await this.db
       .prepare("SELECT * FROM teams WHERE id = ?")
       .bind(id)
